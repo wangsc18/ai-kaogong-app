@@ -25,6 +25,7 @@ import {
   PdfExtractorHandle,
   PdfExtractorWebView,
 } from '../components/PdfExtractorWebView';
+import { PdfQuestionImportModal } from '../components/PdfQuestionImportModal';
 import { ModuleBadge } from '../components/TagBadge';
 import {
   deleteCourseMaterial,
@@ -81,6 +82,7 @@ export function StudyPlannerScreen({
   const [editingMatId, setEditingMatId] = useState<string | null>(null);
   const [tempPageStr, setTempPageStr] = useState('');
   const [tempQStr, setTempQStr] = useState('');
+  const [pdfBankModalVisible, setPdfBankModalVisible] = useState(false);
 
   const reloadData = useCallback(async () => {
     const [mats, savedPlan] = await Promise.all([
@@ -496,10 +498,19 @@ export function StudyPlannerScreen({
                 </Text>
               </View>
 
-              <Pressable style={styles.uploadSmallBtn} onPress={handleAddPdfs}>
-                <Ionicons name="documents-outline" size={16} color="#4F46E5" />
-                <Text style={styles.uploadSmallBtnText}>+ 添PDF(可多选)</Text>
-              </Pressable>
+              <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                <Pressable style={styles.uploadSmallBtn} onPress={handleAddPdfs}>
+                  <Ionicons name="documents-outline" size={15} color="#4F46E5" />
+                  <Text style={styles.uploadSmallBtnText}>+ 添PDF规划</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.bankImportSmallBtn}
+                  onPress={() => setPdfBankModalVisible(true)}
+                >
+                  <Ionicons name="library-outline" size={14} color="#FFFFFF" />
+                  <Text style={styles.bankImportSmallBtnText}>PDF题库入库</Text>
+                </Pressable>
+              </View>
             </View>
 
             {plan ? (
@@ -1063,6 +1074,11 @@ export function StudyPlannerScreen({
           ) : null}
         </ScrollView>
       )}
+      <PdfQuestionImportModal
+        visible={pdfBankModalVisible}
+        onClose={() => setPdfBankModalVisible(false)}
+        onImported={() => onPlanUpdated?.()}
+      />
     </KeyboardAvoidingView>
   );
 }
@@ -1130,6 +1146,22 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '800',
     color: '#4F46E5',
+  },
+  bankImportSmallBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(255,255,255,0.18)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.28)',
+  },
+  bankImportSmallBtnText: {
+    fontSize: 11.8,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
   progressPanel: {
     backgroundColor: 'rgba(255,255,255,0.09)',

@@ -8,13 +8,20 @@ import {
 import {
   getUserDb,
   listCourseMaterials,
+  listCustomImportedBankQuestions,
   listMistakes,
   loadStudyPlanState,
   saveStudyPlanState,
   upsertCourseMaterial,
   upsertMistake,
+  upsertQuestionsIntoActiveBank,
 } from '../db/database';
-import { CourseMaterialDoc, MistakeRecord, StudyPlanState } from '../types/models';
+import {
+  CourseMaterialDoc,
+  MistakeRecord,
+  RealQuestion,
+  StudyPlanState,
+} from '../types/models';
 import { readLocalImageAsDataUri } from './captureService';
 
 interface PortableBackupPayload {
@@ -31,6 +38,7 @@ interface PortableBackupPayload {
   practiceLogs: any[];
   courseMaterials?: CourseMaterialDoc[];
   studyPlan?: StudyPlanState | null;
+  customBankQuestions?: RealQuestion[];
 }
 
 function stripDataUriPrefix(dataUri: string): { ext: string; base64: string } {
@@ -80,9 +88,10 @@ export async function exportFullNotebookBackup(): Promise<void> {
     });
   }
 
-  const [courseMaterials, studyPlan] = await Promise.all([
+  const [courseMaterials, studyPlan, customBankQuestions] = await Promise.all([
     listCourseMaterials(),
     loadStudyPlanState(),
+    listCustomImportedBankQuestions(),
   ]);
 
   const payload: PortableBackupPayload = {
@@ -92,6 +101,7 @@ export async function exportFullNotebookBackup(): Promise<void> {
     practiceLogs,
     courseMaterials,
     studyPlan,
+    customBankQuestions,
   };
 
   const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -190,6 +200,9 @@ export async function importFullNotebookBackup(): Promise<{ restoredMistakes: nu
   }
   if (parsed.studyPlan) {
     await saveStudyPlanState(parsed.studyPlan);
+  }
+  if (Array.isArray(parsed.customBankQuestions) && parsed.customBankQuestions.length > 0) {
+    await upsertQuestionsIntoActiveBank(parsed.customBankQuestions, '备份恢复题库');
   }
 
   return { restoredMistakes: count };

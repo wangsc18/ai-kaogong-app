@@ -52,7 +52,16 @@ int main(int argc, const char * argv[]) {
             return 4;
         }
 
-        for (VNRecognizedTextObservation *obs in req.results) {
+        NSArray<VNRecognizedTextObservation *> *sorted = [req.results sortedArrayUsingComparator:^NSComparisonResult(VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
+            CGFloat ay = a.boundingBox.origin.y;
+            CGFloat by = b.boundingBox.origin.y;
+            if (fabs(ay - by) > 0.012) {
+                return ay > by ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return a.boundingBox.origin.x < b.boundingBox.origin.x ? NSOrderedAscending : NSOrderedDescending;
+        }];
+
+        for (VNRecognizedTextObservation *obs in sorted) {
             VNRecognizedText *top = [[obs topCandidates:1] firstObject];
             if (top) {
                 printf("%s\n", [top.string UTF8String]);

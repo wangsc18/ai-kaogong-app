@@ -11,9 +11,11 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { PdfQuestionImportModal } from '../components/PdfQuestionImportModal';
 import {
   cleanupTempPickedUri,
   pickDocumentSafe,
+  SafePickedDocument,
 } from '../services/localFileReader';
 import { testEndpointConnectivity } from '../ai/aiClient';
 import { AI_PROVIDER_PRESETS } from '../ai/methodCards';
@@ -45,6 +47,7 @@ export function SettingsScreen({
   const [settings, setSettings] = useState<AISettings>(DEFAULT_AI_SETTINGS);
   const [testingWhich, setTestingWhich] = useState<'vision' | 'reasoning' | null>(null);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [pendingPdfForBank, setPendingPdfForBank] = useState<SafePickedDocument | null>(null);
 
   useEffect(() => {
     loadAISettings().then(setSettings);
@@ -94,6 +97,11 @@ export function SettingsScreen({
       if (!asset) return;
 
       const lowerName = `${asset.name || ''} ${asset.uri || ''}`.toLowerCase();
+      if (lowerName.includes('.pdf') || asset.mimeType === 'application/pdf') {
+        setPendingPdfForBank(asset);
+        return;
+      }
+
       setBusyMessage('正在导入离线真题数据包并挂载检索索引...');
 
       try {
@@ -366,7 +374,7 @@ export function SettingsScreen({
         <View style={styles.actionRow}>
           <Pressable style={styles.primaryActionBtn} onPress={handleImportQuestionPack}>
             <Ionicons name="folder-open-outline" size={16} color="#FFFFFF" />
-            <Text style={styles.primaryActionText}>导入外部 .db / .json 题库</Text>
+            <Text style={styles.primaryActionText}>导入 .pdf / .db / .json 题库</Text>
           </Pressable>
           <Pressable style={styles.secondaryActionBtn} onPress={handleResetBundledBank}>
             <Text style={styles.secondaryActionText}>恢复内置大库</Text>
@@ -423,6 +431,12 @@ export function SettingsScreen({
           </Pressable>
         </View>
       </View>
+      <PdfQuestionImportModal
+        visible={Boolean(pendingPdfForBank)}
+        initialPdfAsset={pendingPdfForBank}
+        onClose={() => setPendingPdfForBank(null)}
+        onImported={() => onDataChanged()}
+      />
     </ScrollView>
   );
 }

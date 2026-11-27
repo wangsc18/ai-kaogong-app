@@ -8,6 +8,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { PdfQuestionImportModal } from '../components/PdfQuestionImportModal';
 import { QuestionView } from '../components/QuestionView';
 import { ModuleBadge } from '../components/TagBadge';
 import { queryRealQuestions, recordPracticeAttempt } from '../db/database';
@@ -23,6 +24,7 @@ interface Props {
     motherTypeL3?: string;
     seq: number;
   } | null;
+  onDataChanged?: () => void;
 }
 
 export function QuestionBankScreen({
@@ -30,12 +32,14 @@ export function QuestionBankScreen({
   totalCount,
   activePackName,
   presetFilter,
+  onDataChanged,
 }: Props) {
   const [moduleFilter, setModuleFilter] = useState<ModuleL1 | '全部'>('全部');
   const [motherFilter, setMotherFilter] = useState<string>('');
   const [keyword, setKeyword] = useState<string>('');
   const [questions, setQuestions] = useState<RealQuestion[]>([]);
   const [expandedQid, setExpandedQid] = useState<string | null>(null);
+  const [pdfImportVisible, setPdfImportVisible] = useState(false);
 
   useEffect(() => {
     if (!presetFilter) return;
@@ -79,9 +83,15 @@ export function QuestionBankScreen({
       <View style={styles.headerBox}>
         <View style={styles.packStatusRow}>
           <Text style={styles.packTitle} numberOfLines={1}>
-            📦 {activePackName}
+            📦 {activePackName}（{totalCount}题）
           </Text>
-          <Text style={styles.packCount}>共 {totalCount} 题</Text>
+          <Pressable
+            style={styles.importPdfBtn}
+            onPress={() => setPdfImportVisible(true)}
+          >
+            <Ionicons name="document-attach-outline" size={14} color="#FFFFFF" />
+            <Text style={styles.importPdfBtnText}>+ 导入PDF题库</Text>
+          </Pressable>
         </View>
 
         <View style={styles.searchBox}>
@@ -205,6 +215,14 @@ export function QuestionBankScreen({
           );
         })}
       </ScrollView>
+      <PdfQuestionImportModal
+        visible={pdfImportVisible}
+        onClose={() => setPdfImportVisible(false)}
+        onImported={() => {
+          loadQuestions();
+          onDataChanged?.();
+        }}
+      />
     </View>
   );
 }
@@ -238,6 +256,20 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: '#4F46E5',
+  },
+  importPdfBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#4F46E5',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  importPdfBtnText: {
+    fontSize: 11.8,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
   searchBox: {
     flexDirection: 'row',

@@ -525,6 +525,91 @@ export async function importExternalQuestionBankDb(
   return { packName, count: countRow.cnt };
 }
 
+/**
+ * 将解析出的结构化题目（来自 PDF 刷题集或外部 JSON）直接增量并入【当前正在使用的真题库】，
+ * 自动保留原有万道真题、同步更新 FTS5 全文检索索引与总题量统计！
+ */
+export async function upsertQuestionsIntoActiveBank(
+  questions: RealQuestion[],
+  sourceLabel?: string
+): Promise<{ addedOrUpdated: number; totalCount: number }> {
+  if (!questions.length) {
+    const db = getBankDb();
+    const row = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM real_questions'
+    );
+    return { addedOrUpdated: 0, totalCount: row?.cnt || 0 };
+  }
+
+  const db = getBankDb();
+  let added = 0;
+
+  await db.withTransactionAsync(async () => {
+    for (const q of questions) {
+      const stem = (q.stem || '').trim();
+      if (!stem) continue;
+
+      await db.runAsync(
+        `INSERT OR REPLACE INTO real_questions (
+          qid, source_exam, year, province,
+          module_l1, category_l2, mother_type_l3,
+          material_id, material_text, material_images_json,
+          stem, stem_images_json, options_json,
+          answer, official_analysis, fast_tips, anchor_keywords
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          q.qid,
+          q.sourceExam || sourceLabel || 'PDF导入刷题集',
+          q.year || 2026,
+          q.province || '刷题集',
+          q.moduleL1,
+          q.categoryL2,
+          q.motherTypeL3,
+          q.materialId || null,
+          q.materialText || null,
+          JSON.stringify(q.materialImages || []),
+          stem,
+          JSON.stringify(q.stemImages || []),
+          JSON.stringify(q.options || []),
+          (q.answer || '').toUpperCase(),
+          q.officialAnalysis || '',
+          q.fastTips || '',
+          q.anchorKeywords || `${q.motherTypeL3} ${q.categoryL2}`,
+        ]
+      );
+
+      await db.runAsync('DELETE FROM real_questions_fts WHERE qid = ?', [q.qid]);
+      const segBody = `${q.anchorKeywords} ${q.motherTypeL3} ${cjkBigramSegment(
+        stem.slice(0, 190)
+      )} ${cjkBigramSegment(q.anchorKeywords)}`;
+      await db.runAsync(
+        'INSERT INTO real_questions_fts (qid, seg_body) VALUES (?, ?)',
+        [q.qid, segBody]
+      );
+      added += 1;
+    }
+  });
+
+  const totalRow = await db.getFirstAsync<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM real_questions'
+  );
+  const totalCount = totalRow?.cnt || added;
+  await db.runAsync(
+    `INSERT OR REPLACE INTO pack_meta (key, value) VALUES ('pack_name', ?), ('question_count', ?)`,
+    [`本地融合真题库 (${totalCount}题)`, String(totalCount)]
+  );
+
+  return { addedOrUpdated: added, totalCount };
+}
+
+export async function listCustomImportedBankQuestions(): Promise<RealQuestion[]> {
+  const db = getBankDb();
+  const rows = await db.getAllAsync<any>(
+    "SELECT * FROM real_questions WHERE qid LIKE 'pdf_%' OR qid LIKE 'imp_%'"
+  );
+  return rows.map(mapRowToRealQuestion);
+}
+
 export async function importJsonQuestionsIntoSeedBank(
   pickedSource: File | string
 ): Promise<number> {
@@ -536,66 +621,37 @@ export async function importJsonQuestionsIntoSeedBank(
     throw new Error('JSON 文件中没有检测到题目数组');
   }
 
-  if (
-    activeBankDbInfo.name !== BUNDLED_OPEN_BANK_DB_NAME &&
-    activeBankDbInfo.name !== FALLBACK_SEED_DB_NAME
-  ) {
-    if (bankDb) await bankDb.closeAsync();
-    await openAndEnsureSeedBank();
-  }
-  const db = getBankDb();
-  let added = 0;
-
-  for (const item of items) {
-    const qid = String(item.qid || `imp_${Date.now()}_${added}`);
+  const normalizedList: RealQuestion[] = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
     const stem = String(item.stem || '').trim();
     if (!stem) continue;
-    const options: QuestionOption[] = item.options || [];
     const mod = normalizeModuleL1(item.module_l1 || item.moduleL1);
     const l2 = String(item.category_l2 || item.categoryL2 || '综合题型');
     const l3 = String(item.mother_type_l3 || item.motherTypeL3 || '综合考点');
-    const anchors = String(item.anchor_keywords || item.anchorKeywords || `${l3} ${l2}`);
-
-    await db.runAsync(
-      `INSERT OR REPLACE INTO real_questions (
-        qid, source_exam, year, province, module_l1, category_l2, mother_type_l3,
-        material_text, stem, options_json, answer, official_analysis, fast_tips, anchor_keywords
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        qid,
-        String(item.source_exam || item.sourceExam || '导入真题'),
-        Number(item.year || 2025),
-        String(item.province || '国考'),
-        mod,
-        l2,
-        l3,
-        item.material_text || item.materialText || null,
-        stem,
-        JSON.stringify(options),
-        String(item.answer || '').toUpperCase(),
-        String(item.official_analysis || item.officialAnalysis || ''),
-        String(item.fast_tips || item.fastTips || ''),
-        anchors,
-      ]
-    );
-    await db.runAsync('DELETE FROM real_questions_fts WHERE qid = ?', [qid]);
-    const segBody = `${anchors} ${l3} ${cjkBigramSegment(stem.slice(0, 190))} ${cjkBigramSegment(anchors)}`;
-    await db.runAsync(
-      `INSERT INTO real_questions_fts (qid, seg_body) VALUES (?, ?)`,
-      [qid, segBody]
-    );
-    added += 1;
+    normalizedList.push({
+      qid: String(item.qid || `imp_${Date.now()}_${idx}`),
+      sourceExam: String(item.source_exam || item.sourceExam || '导入题库'),
+      year: Number(item.year || 2026),
+      province: String(item.province || '国考'),
+      moduleL1: mod,
+      categoryL2: l2,
+      motherTypeL3: l3,
+      materialId: item.material_id || item.materialId || null,
+      materialText: item.material_text || item.materialText || null,
+      materialImages: item.material_images || item.materialImages || [],
+      stem,
+      stemImages: item.stem_images || item.stemImages || [],
+      options: item.options || [],
+      answer: String(item.answer || '').toUpperCase(),
+      officialAnalysis: String(item.official_analysis || item.officialAnalysis || ''),
+      fastTips: String(item.fast_tips || item.fastTips || ''),
+      anchorKeywords: String(item.anchor_keywords || item.anchorKeywords || `${l3} ${l2}`),
+    });
   }
 
-  const totalRow = await db.getFirstAsync<{ cnt: number }>(
-    'SELECT COUNT(*) as cnt FROM real_questions'
-  );
-  await db.runAsync(
-    `INSERT OR REPLACE INTO pack_meta (key, value) VALUES ('pack_name', ?), ('question_count', ?)`,
-    [`本地合并真题库 (${totalRow?.cnt || added}题)`, String(totalRow?.cnt || added)]
-  );
-  await setSettingValue('active_question_bank_ref', '');
-  return added;
+  const res = await upsertQuestionsIntoActiveBank(normalizedList, '导入JSON题库');
+  return res.addedOrUpdated;
 }
 
 export async function resetToSeedQuestionBank(): Promise<void> {

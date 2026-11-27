@@ -18,6 +18,7 @@ __pycache__/
 *.pyc
 scripts/dist/*.db
 scripts/dist/*.zip
+scripts/dist/*.json
 *.apk
 
 # OS

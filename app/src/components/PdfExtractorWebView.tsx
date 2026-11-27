@@ -21,11 +21,27 @@ export interface PickedPdfAsset {
   base64?: string;
 }
 
+export interface PdfBankPageExtractionOutput {
+  totalPages: number;
+  fullText: string;
+  tailPagesText: string;
+  isScannedPdf: boolean;
+  scannedPageImages: Array<{
+    pageNum: number;
+    base64: string;
+  }>;
+}
+
 export interface PdfExtractorHandle {
   extractPdf: (
     pickedFile: PickedPdfAsset,
     onProgress?: (msg: string) => void
   ) => Promise<PdfExtractionOutput>;
+  extractFullPagesForBank: (
+    pickedFile: PickedPdfAsset,
+    options?: { startPage?: number; endPage?: number; maxScannedPages?: number },
+    onProgress?: (msg: string) => void
+  ) => Promise<PdfBankPageExtractionOutput>;
 }
 
 const PDF_PARSER_HTML = `<!DOCTYPE html>
@@ -267,6 +283,150 @@ const PDF_PARSER_HTML = `<!DOCTYPE html>
       });
     }
   };
+
+  function extractPageLines(content) {
+    let out = '';
+    let lastY = null;
+    for (const item of content.items) {
+      const str = item.str || '';
+      const y = item.transform ? item.transform[5] : null;
+      if (lastY !== null && y !== null && Math.abs(y - lastY) > 4.2) {
+        out += '\\n';
+      }
+      out += str;
+      if (item.hasEOL) {
+        out += '\\n';
+        lastY = null;
+      } else if (str.trim().length > 0 && y !== null) {
+        lastY = y;
+      }
+    }
+    return out.replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim();
+  }
+
+  window.__runBankFullExtraction = async function(startPageOpt, endPageOpt, maxScanOpt) {
+    try {
+      if (!window.__pdfReady && !window.pdfjsLib) {
+        loadPdfJs(0);
+      }
+      let waitCount = 0;
+      while (!window.__pdfReady && waitCount < 75) {
+        await new Promise(r => setTimeout(r, 200));
+        waitCount++;
+      }
+      if (!window.pdfjsLib) {
+        throw new Error('PDF 解析组件加载超时，请确认手机已连接网络后重试');
+      }
+
+      const fullB64 = window.__b64Parts.join('');
+      window.__b64Parts = [];
+      const binary = atob(fullB64);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+
+      let pdf;
+      try {
+        pdf = await window.pdfjsLib.getDocument({
+          data: bytes,
+          cMapUrl: window.__activeCmapUrl,
+          cMapPacked: true
+        }).promise;
+      } catch (workerErr) {
+        pdf = await window.pdfjsLib.getDocument({
+          data: bytes,
+          cMapUrl: window.__activeCmapUrl,
+          cMapPacked: true,
+          disableWorker: true
+        }).promise;
+      }
+
+      const totalPages = pdf.numPages;
+      const sPage = Math.max(1, Math.min(totalPages, startPageOpt || 1));
+      const ePage = Math.max(sPage, Math.min(totalPages, endPageOpt || totalPages));
+      const maxScan = maxScanOpt || 12;
+
+      const mainPages = [];
+      let totalChars = 0;
+
+      for (let p = sPage; p <= ePage; p++) {
+        if ((p - sPage) % 8 === 0) {
+          sendMsg({
+            type: 'progress',
+            message: '正在逐页提取题目文本 (第 ' + p + ' / ' + ePage + ' 页)...'
+          });
+        }
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        const lineTxt = extractPageLines(content);
+        if (lineTxt.length > 0) {
+          totalChars += lineTxt.length;
+          mainPages.push(lineTxt);
+        }
+      }
+
+      // 若用户仅截取了前段页码（例如第1~40页），自动顺带读取全书最后 6 页以捕获卷末参考答案表！
+      const tailPages = [];
+      if (ePage < totalPages) {
+        const tailStart = Math.max(ePage + 1, totalPages - 5);
+        for (let tp = tailStart; tp <= totalPages; tp++) {
+          const page = await pdf.getPage(tp);
+          const content = await page.getTextContent();
+          const lineTxt = extractPageLines(content);
+          if (lineTxt.length > 0) {
+            tailPages.push(lineTxt);
+          }
+        }
+      }
+
+      const isScannedPdf = totalChars < 60;
+      const scannedPageImages = [];
+      if (isScannedPdf) {
+        const scanEnd = Math.min(ePage, sPage + maxScan - 1);
+        for (let sp = sPage; sp <= scanEnd; sp++) {
+          sendMsg({
+            type: 'progress',
+            message: '扫描版 PDF 渲染图像中 (第 ' + sp + ' / ' + scanEnd + ' 页)...'
+          });
+          const page = await pdf.getPage(sp);
+          const viewport = page.getViewport({ scale: 1.35 });
+          const canvas = document.createElement('canvas');
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          const ctx = canvas.getContext('2d');
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
+          const b64 = dataUrl.split(',')[1] || '';
+          if (b64) {
+            scannedPageImages.push({ pageNum: sp, base64: b64 });
+          }
+        }
+      }
+
+      try {
+        await pdf.cleanup();
+        await pdf.destroy();
+      } catch (e) {}
+
+      sendMsg({
+        type: 'done',
+        result: {
+          totalPages,
+          fullText: mainPages.join('\\n\\n'),
+          tailPagesText: tailPages.join('\\n\\n'),
+          isScannedPdf,
+          scannedPageImages
+        }
+      });
+    } catch (err) {
+      sendMsg({
+        type: 'error',
+        message: (err && err.message) ? err.message : String(err)
+      });
+    }
+  };
 </script>
 </body>
 </html>`;
@@ -274,45 +434,51 @@ const PDF_PARSER_HTML = `<!DOCTYPE html>
 export const PdfExtractorWebView = forwardRef<PdfExtractorHandle>((_, ref) => {
   const webViewRef = useRef<WebView<object>>(null);
   const pendingJobRef = useRef<{
-    resolve: (res: PdfExtractionOutput) => void;
+    resolve: (res: any) => void;
     reject: (err: Error) => void;
     onProgress?: (msg: string) => void;
   } | null>(null);
 
+  async function pushPdfToWebView(
+    pickedFile: PickedPdfAsset,
+    onProgress?: (msg: string) => void
+  ): Promise<void> {
+    if (!webViewRef.current) {
+      throw new Error('PDF 解析器组件未挂载');
+    }
+    if (pickedFile.size && pickedFile.size > 60 * 1024 * 1024) {
+      throw new Error('单个 PDF 文件超过 60MB，建议使用项目 scripts/import_pdf_workbooks.py 在电脑端极速转换后导入');
+    }
+
+    onProgress?.('正在读取本地 PDF 文件...');
+    const b64 = await readUriAsBase64(pickedFile.uri, pickedFile.base64);
+    if (b64.length > 82 * 1024 * 1024) {
+      throw new Error('单个 PDF 文件超过 60MB，建议使用电脑端脚本转换后导入');
+    }
+
+    webViewRef.current.injectJavaScript('window.__resetPdfBuffer(); true;');
+    const CHUNK_SIZE = 180000;
+    const totalChunks = Math.max(1, Math.ceil(b64.length / CHUNK_SIZE));
+    let chunkIdx = 0;
+
+    for (let offset = 0; offset < b64.length; offset += CHUNK_SIZE) {
+      const slice = b64.slice(offset, offset + CHUNK_SIZE);
+      webViewRef.current?.injectJavaScript(
+        `window.__appendPdfChunk(${JSON.stringify(slice)}); true;`
+      );
+      chunkIdx += 1;
+      if (chunkIdx % 3 === 0) {
+        onProgress?.(
+          `正在载入 PDF 数据 (${Math.min(99, Math.round((chunkIdx / totalChunks) * 100))}%)...`
+        );
+        await new Promise((r) => setTimeout(r, 8));
+      }
+    }
+  }
+
   useImperativeHandle(ref, () => ({
     async extractPdf(pickedFile: PickedPdfAsset, onProgress?: (msg: string) => void) {
-      if (!webViewRef.current) {
-        throw new Error('PDF 解析器组件未挂载');
-      }
-
-      if (pickedFile.size && pickedFile.size > 45 * 1024 * 1024) {
-        throw new Error('单个 PDF 文件超过 45MB，建议按模块拆分后再上传分析');
-      }
-
-      onProgress?.('正在读取本地 PDF 文件...');
-      const b64 = await readUriAsBase64(pickedFile.uri, pickedFile.base64);
-      if (b64.length > 62 * 1024 * 1024) {
-        throw new Error('单个 PDF 文件超过 45MB，建议按模块拆分后再上传分析');
-      }
-
-      webViewRef.current.injectJavaScript('window.__resetPdfBuffer(); true;');
-      const CHUNK_SIZE = 180000;
-      const totalChunks = Math.max(1, Math.ceil(b64.length / CHUNK_SIZE));
-      let chunkIdx = 0;
-
-      for (let offset = 0; offset < b64.length; offset += CHUNK_SIZE) {
-        const slice = b64.slice(offset, offset + CHUNK_SIZE);
-        webViewRef.current?.injectJavaScript(
-          `window.__appendPdfChunk(${JSON.stringify(slice)}); true;`
-        );
-        chunkIdx += 1;
-        if (chunkIdx % 3 === 0) {
-          onProgress?.(
-            `正在载入 PDF 数据 (${Math.min(99, Math.round((chunkIdx / totalChunks) * 100))}%)...`
-          );
-          await new Promise((r) => setTimeout(r, 8));
-        }
-      }
+      await pushPdfToWebView(pickedFile, onProgress);
 
       return new Promise<PdfExtractionOutput>((resolve, reject) => {
         const timeoutId = setTimeout(() => {
@@ -334,6 +500,42 @@ export const PdfExtractorWebView = forwardRef<PdfExtractorHandle>((_, ref) => {
           onProgress,
         };
         webViewRef.current?.injectJavaScript('window.__runPdfExtraction(); true;');
+      });
+    },
+
+    async extractFullPagesForBank(
+      pickedFile: PickedPdfAsset,
+      options?: { startPage?: number; endPage?: number; maxScannedPages?: number },
+      onProgress?: (msg: string) => void
+    ) {
+      await pushPdfToWebView(pickedFile, onProgress);
+
+      const sPage = options?.startPage || 0;
+      const ePage = options?.endPage || 0;
+      const mScan = options?.maxScannedPages || 12;
+
+      return new Promise<PdfBankPageExtractionOutput>((resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+          if (pendingJobRef.current) {
+            pendingJobRef.current = null;
+            reject(new Error('PDF 题库解析超时，对于超大文件可填写页码区间分批导入'));
+          }
+        }, 120000);
+
+        pendingJobRef.current = {
+          resolve: (res) => {
+            clearTimeout(timeoutId);
+            resolve(res);
+          },
+          reject: (err) => {
+            clearTimeout(timeoutId);
+            reject(err);
+          },
+          onProgress,
+        };
+        webViewRef.current?.injectJavaScript(
+          `window.__runBankFullExtraction(${sPage}, ${ePage}, ${mScan}); true;`
+        );
       });
     },
   }));

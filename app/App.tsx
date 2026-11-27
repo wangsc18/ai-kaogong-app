@@ -243,6 +243,7 @@ function MainApplication() {
             totalCount={stats.totalRealQuestions}
             activePackName={stats.activePackName}
             presetFilter={bankPreset}
+            onDataChanged={reloadDashboard}
           />
         )}
 
