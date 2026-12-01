@@ -15,6 +15,7 @@ import {
   getDashboardStats,
   initializeDatabases,
   listMistakes,
+  loadActiveDrillSession,
   loadStudyPlanState,
 } from './src/db/database';
 import { CaptureWizardModal } from './src/screens/CaptureWizardModal';
@@ -26,6 +27,7 @@ import { ReviewSessionModal } from './src/screens/ReviewSessionModal';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { StudyPlannerScreen } from './src/screens/StudyPlannerScreen';
 import {
+  ActiveDrillSession,
   DashboardStats,
   MistakeRecord,
   ModuleL1,
@@ -38,7 +40,7 @@ const TAB_TITLES: Record<TabKey, string> = {
   home: '今日复盘工作台',
   planner: '讲义分析与进度规划',
   mistakes: '我的错题本',
-  bank: '开源历年真题库',
+  bank: 'AI 定制刷题与真题库',
   settings: 'AI 接口与数据设置',
 };
 
@@ -61,6 +63,9 @@ function MainApplication() {
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
   const [recentMistakes, setRecentMistakes] = useState<MistakeRecord[]>([]);
   const [studyPlan, setStudyPlan] = useState<StudyPlanState | null>(null);
+  const [activeDrillSession, setActiveDrillSession] =
+    useState<ActiveDrillSession | null>(null);
+  const [drillFocusSeq, setDrillFocusSeq] = useState(0);
   const [bankPreset, setBankPreset] = useState<{
     moduleL1: ModuleL1;
     motherTypeL3?: string;
@@ -74,14 +79,16 @@ function MainApplication() {
   const [reviewVisible, setReviewVisible] = useState(false);
 
   const reloadDashboard = useCallback(async () => {
-    const [s, recents, plan] = await Promise.all([
+    const [s, recents, plan, drill] = await Promise.all([
       getDashboardStats(),
       listMistakes(),
       loadStudyPlanState(),
+      loadActiveDrillSession(),
     ]);
     setStats(s);
     setRecentMistakes(recents);
     setStudyPlan(plan);
+    setActiveDrillSession(drill);
     setRefreshTick((t) => t + 1);
   }, []);
 
@@ -202,6 +209,12 @@ function MainApplication() {
             stats={stats}
             recentMistakes={recentMistakes}
             studyPlan={studyPlan}
+            activeDrillSession={activeDrillSession}
+            onDrillSessionUpdated={(session) => setActiveDrillSession(session)}
+            onOpenDrillPage={() => {
+              setDrillFocusSeq((s) => s + 1);
+              setActiveTab('bank');
+            }}
             onOpenCapture={() => setCaptureVisible(true)}
             onStartDueReview={handleStartDueReview}
             onStartAllReview={handleStartAllReview}
@@ -242,6 +255,9 @@ function MainApplication() {
             refreshTick={refreshTick}
             totalCount={stats.totalRealQuestions}
             activePackName={stats.activePackName}
+            activeDrillSession={activeDrillSession}
+            drillFocusSeq={drillFocusSeq}
+            onUpdateDrillSession={(next) => setActiveDrillSession(next)}
             presetFilter={bankPreset}
             onDataChanged={reloadDashboard}
           />
@@ -301,13 +317,25 @@ function MainApplication() {
           </Pressable>
 
           <Pressable style={styles.tabItem} onPress={() => setActiveTab('bank')}>
-            <Ionicons
-              name={activeTab === 'bank' ? 'library' : 'library-outline'}
-              size={21}
-              color={activeTab === 'bank' ? '#4F46E5' : '#6B7280'}
-            />
+            <View style={{ position: 'relative' }}>
+              <Ionicons
+                name={activeTab === 'bank' ? 'library' : 'library-outline'}
+                size={21}
+                color={activeTab === 'bank' ? '#4F46E5' : '#6B7280'}
+              />
+              {activeDrillSession &&
+              activeDrillSession.questions.length >
+                Object.keys(activeDrillSession.completedMap || {}).length ? (
+                <View style={styles.tabDotBadge}>
+                  <Text style={styles.tabDotBadgeText}>
+                    {activeDrillSession.questions.length -
+                      Object.keys(activeDrillSession.completedMap || {}).length}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <Text style={[styles.tabLabel, activeTab === 'bank' && styles.tabLabelActive]}>
-              真题库
+              刷题页
             </Text>
           </Pressable>
         </View>
@@ -443,6 +471,23 @@ const styles = StyleSheet.create({
   tabLabelActive: {
     color: '#4F46E5',
     fontWeight: '700',
+  },
+  tabDotBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -10,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: '#DC2626',
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tabDotBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9.5,
+    fontWeight: '800',
   },
   fabButton: {
     width: 48,

@@ -220,7 +220,9 @@ export function MistakeDetailModal({ mistake, visible, onClose, onUpdated }: Pro
               }
               materialText={record.materialText}
               materialImageUri={record.captureImages.materialImageUri}
+              materialImages={record.materialImages}
               stemText={record.stemText}
+              stemImages={record.stemImages}
               capturedStemImageUri={record.captureImages.stemImageUri}
               isMatchedCleanQuestion={Boolean(record.matchedQid)}
               options={record.options}
@@ -332,7 +334,9 @@ export function MistakeDetailModal({ mistake, visible, onClose, onUpdated }: Pro
                           <View style={styles.simExpandedBody}>
                             <QuestionView
                               materialText={rec.question.materialText}
+                              materialImages={rec.question.materialImages}
                               stemText={rec.question.stem}
+                              stemImages={rec.question.stemImages}
                               options={rec.question.options}
                               correctAnswer={rec.question.answer}
                               fastTips={rec.question.fastTips}

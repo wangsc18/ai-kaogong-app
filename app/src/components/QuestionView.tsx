@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Image,
+  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -13,7 +14,9 @@ export interface QuestionViewProps {
   sourceBadge?: string;
   materialText?: string | null;
   materialImageUri?: string | null;
+  materialImages?: string[];
   stemText: string;
+  stemImages?: string[];
   /** 若为未命中原题库的实拍图，或用户手动切到看实拍原图 */
   capturedStemImageUri?: string | null;
   isMatchedCleanQuestion?: boolean;
@@ -35,7 +38,9 @@ export function QuestionView({
   sourceBadge,
   materialText,
   materialImageUri,
+  materialImages,
   stemText,
+  stemImages,
   capturedStemImageUri,
   isMatchedCleanQuestion,
   options,
@@ -52,6 +57,7 @@ export function QuestionView({
     Boolean(capturedStemImageUri && !isMatchedCleanQuestion)
   );
   const [expandMaterial, setExpandMaterial] = useState<boolean>(true);
+  const [zoomImageUri, setZoomImageUri] = useState<string | null>(null);
   const startTimeRef = useRef<number>(Date.now());
 
   useEffect(() => {
@@ -59,7 +65,15 @@ export function QuestionView({
     setRevealed(defaultRevealAnswer);
     setShowCapturedPhoto(Boolean(capturedStemImageUri && !isMatchedCleanQuestion));
     startTimeRef.current = Date.now();
-  }, [stemText, correctAnswer, defaultRevealAnswer, capturedStemImageUri, isMatchedCleanQuestion]);
+  }, [
+    sourceBadge,
+    stemText,
+    stemImages?.[0],
+    correctAnswer,
+    defaultRevealAnswer,
+    capturedStemImageUri,
+    isMatchedCleanQuestion,
+  ]);
 
   const handleSelectOption = (key: string) => {
     if (revealed) return;
@@ -108,7 +122,7 @@ export function QuestionView({
       )}
 
       {/* 共享统计材料区（资料分析） */}
-      {(materialText || materialImageUri) && (
+      {(materialText || materialImageUri || (materialImages && materialImages.length > 0)) && (
         <View style={styles.materialCard}>
           <Pressable
             style={styles.materialHeader}
@@ -124,12 +138,23 @@ export function QuestionView({
           {expandMaterial && (
             <View style={styles.materialBody}>
               {materialImageUri ? (
-                <Image
-                  source={{ uri: materialImageUri }}
-                  style={styles.capturedImage}
-                  resizeMode="contain"
-                />
+                <Pressable onPress={() => setZoomImageUri(materialImageUri)}>
+                  <Image
+                    source={{ uri: materialImageUri }}
+                    style={styles.capturedImage}
+                    resizeMode="contain"
+                  />
+                </Pressable>
               ) : null}
+              {materialImages?.map((imgUri, idx) => (
+                <Pressable key={idx} onPress={() => setZoomImageUri(imgUri)}>
+                  <Image
+                    source={{ uri: imgUri }}
+                    style={styles.capturedImage}
+                    resizeMode="contain"
+                  />
+                </Pressable>
+              ))}
               {materialText ? <Text style={styles.materialText}>{materialText}</Text> : null}
             </View>
           )}
@@ -138,17 +163,40 @@ export function QuestionView({
 
       {/* 实拍裁剪图展示（模考题默认展示，命中真题时可手动切换对照） */}
       {showCapturedPhoto && capturedStemImageUri ? (
-        <View style={styles.photoBox}>
+        <Pressable
+          style={styles.photoBox}
+          onPress={() => setZoomImageUri(capturedStemImageUri)}
+        >
           <Image
             source={{ uri: capturedStemImageUri }}
             style={styles.capturedImage}
             resizeMode="contain"
           />
-        </View>
+        </Pressable>
       ) : null}
 
       {/* 题干 */}
       <Text style={styles.stemText}>{stemText}</Text>
+
+      {/* 题库自带高清配图（如图形推理题干与ABCD图形区、几何题图等，支持点击全屏放大） */}
+      {!showCapturedPhoto && stemImages && stemImages.length > 0 ? (
+        <View style={styles.stemImagesWrap}>
+          {stemImages.map((imgUri, idx) => (
+            <Pressable
+              key={idx}
+              style={styles.diagramCard}
+              onPress={() => setZoomImageUri(imgUri)}
+            >
+              <Image
+                source={{ uri: imgUri }}
+                style={styles.diagramImage}
+                resizeMode="contain"
+              />
+              <Text style={styles.zoomHintText}>🔍 点击图片可全屏放大查看细节</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
 
       {/* 可交互 A/B/C/D 选项列表 */}
       <View style={styles.optionsWrap}>
@@ -243,6 +291,25 @@ export function QuestionView({
           ) : null}
         </View>
       )}
+
+      {/* 点击配图全屏高清预览弹窗 */}
+      <Modal
+        visible={Boolean(zoomImageUri)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setZoomImageUri(null)}
+      >
+        <Pressable style={styles.zoomBackdrop} onPress={() => setZoomImageUri(null)}>
+          {zoomImageUri ? (
+            <Image
+              source={{ uri: zoomImageUri }}
+              style={styles.zoomFullImage}
+              resizeMode="contain"
+            />
+          ) : null}
+          <Text style={styles.zoomCloseHint}>轻触任意处关闭大图</Text>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -337,7 +404,45 @@ const styles = StyleSheet.create({
     lineHeight: 24,
     color: '#111827',
     fontWeight: '500',
+    marginBottom: 12,
+  },
+  stemImagesWrap: {
+    gap: 8,
     marginBottom: 14,
+  },
+  diagramCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    padding: 8,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    alignItems: 'center',
+  },
+  diagramImage: {
+    width: '100%',
+    height: 215,
+  },
+  zoomHintText: {
+    fontSize: 11,
+    color: '#64748B',
+    marginTop: 4,
+  },
+  zoomBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.92)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 12,
+  },
+  zoomFullImage: {
+    width: '100%',
+    height: '82%',
+  },
+  zoomCloseHint: {
+    color: '#E2E8F0',
+    fontSize: 13,
+    fontWeight: '600',
+    marginTop: 12,
   },
   optionsWrap: {
     gap: 9,

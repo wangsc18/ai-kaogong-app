@@ -143,7 +143,9 @@ export function ReviewSessionModal({ visible, queue, onClose, onFinished }: Prop
                 }
                 materialText={current.materialText}
                 materialImageUri={current.captureImages.materialImageUri}
+                materialImages={current.materialImages}
                 stemText={current.stemText}
+                stemImages={current.stemImages}
                 capturedStemImageUri={current.captureImages.stemImageUri}
                 isMatchedCleanQuestion={Boolean(current.matchedQid)}
                 options={current.options}

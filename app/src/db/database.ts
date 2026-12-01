@@ -7,15 +7,18 @@ import { SEED_REAL_QUESTIONS } from '../data/seedQuestions';
 import { readUriAsBase64, readUriAsText } from '../services/localFileReader';
 import { normalizeModuleL1 } from '../taxonomy/kaogongTaxonomy';
 import {
+  ActiveDrillSession,
   AISettings,
   AppPracticeSnapshot,
   CourseMaterialDoc,
   DashboardStats,
   ErrorReason,
+  HomeCoachTurn,
   MasteryStatus,
   MaterialDocType,
   MistakeRecord,
   ModuleL1,
+  PracticeDrillSpec,
   PracticeLog,
   QuestionOption,
   RealQuestion,
@@ -23,7 +26,8 @@ import {
 } from '../types/models';
 
 const USER_DB_NAME = 'user_notebook_v1.db';
-const BUNDLED_OPEN_BANK_DB_NAME = 'bundled_open_bank_v2.db';
+const PREV_BUNDLED_OPEN_BANK_DB_NAME = 'bundled_open_bank_v2.db';
+const BUNDLED_OPEN_BANK_DB_NAME = 'bundled_open_bank_v3.db';
 const FALLBACK_SEED_DB_NAME = 'seed_question_bank_v1.db';
 
 let userDb: SQLite.SQLiteDatabase | null = null;
@@ -325,6 +329,31 @@ async function openAndEnsureSeedBank(): Promise<void> {
       if (countRow && countRow.cnt >= 100) {
         bankDb = bundledDb;
         activeBankDbInfo = { name: BUNDLED_OPEN_BANK_DB_NAME };
+        // 若旧版 v2 库中曾有用户自定义导入的 pdf_/imp_ 题目，自动无损迁移过来
+        try {
+          const migratedFlag = await getSettingValue('migrated_custom_bank_to_v3');
+          if (!migratedFlag) {
+            const oldDb = await SQLite.openDatabaseAsync(PREV_BUNDLED_OPEN_BANK_DB_NAME);
+            const hasTable = await oldDb.getFirstAsync<{ name: string }>(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name='real_questions'"
+            );
+            const customRows = hasTable
+              ? await oldDb.getAllAsync<any>(
+                  "SELECT * FROM real_questions WHERE qid LIKE 'pdf_%' OR qid LIKE 'imp_%'"
+                )
+              : [];
+            await oldDb.closeAsync();
+            if (customRows.length > 0) {
+              await upsertQuestionsIntoActiveBank(
+                customRows.map(mapRowToRealQuestion),
+                '自动迁移自定义题库'
+              );
+            }
+            await setSettingValue('migrated_custom_bank_to_v3', '1');
+          }
+        } catch {
+          await setSettingValue('migrated_custom_bank_to_v3', '1');
+        }
         return;
       }
       await bundledDb.closeAsync();
@@ -675,6 +704,7 @@ export async function getRealQuestionById(qid: string): Promise<RealQuestion | n
 
 export async function queryRealQuestions(params: {
   moduleL1?: ModuleL1 | '全部';
+  categoryL2?: string;
   motherTypeL3?: string;
   keyword?: string;
   limit?: number;
@@ -685,21 +715,28 @@ export async function queryRealQuestions(params: {
   if (params.keyword && params.keyword.trim()) {
     const ftsExpr = buildSafeFtsQuery(params.keyword);
     if (ftsExpr) {
-      const sql =
-        params.moduleL1 && params.moduleL1 !== '全部'
-          ? `SELECT rq.* FROM real_questions_fts fts
-             JOIN real_questions rq ON rq.qid = fts.qid
-             WHERE real_questions_fts MATCH ? AND rq.module_l1 = ?
-             ORDER BY rank LIMIT ?`
-          : `SELECT rq.* FROM real_questions_fts fts
-             JOIN real_questions rq ON rq.qid = fts.qid
-             WHERE real_questions_fts MATCH ?
-             ORDER BY rank LIMIT ?`;
-      const args =
-        params.moduleL1 && params.moduleL1 !== '全部'
-          ? [ftsExpr, params.moduleL1, limit]
-          : [ftsExpr, limit];
-      const rows = await db.getAllAsync<any>(sql, args);
+      const extraClauses: string[] = [];
+      const extraArgs: any[] = [];
+      if (params.moduleL1 && params.moduleL1 !== '全部') {
+        extraClauses.push('rq.module_l1 = ?');
+        extraArgs.push(params.moduleL1);
+      }
+      if (params.categoryL2) {
+        extraClauses.push('rq.category_l2 = ?');
+        extraArgs.push(params.categoryL2);
+      }
+      if (params.motherTypeL3) {
+        extraClauses.push('rq.mother_type_l3 = ?');
+        extraArgs.push(params.motherTypeL3);
+      }
+      const extraSql = extraClauses.length ? `AND ${extraClauses.join(' AND ')}` : '';
+      const rows = await db.getAllAsync<any>(
+        `SELECT rq.* FROM real_questions_fts fts
+         JOIN real_questions rq ON rq.qid = fts.qid
+         WHERE real_questions_fts MATCH ? ${extraSql}
+         ORDER BY rank LIMIT ?`,
+        [ftsExpr, ...extraArgs, limit]
+      );
       if (rows.length > 0) return rows.map(mapRowToRealQuestion);
     }
   }
@@ -709,6 +746,10 @@ export async function queryRealQuestions(params: {
   if (params.moduleL1 && params.moduleL1 !== '全部') {
     clauses.push('module_l1 = ?');
     bind.push(params.moduleL1);
+  }
+  if (params.categoryL2) {
+    clauses.push('category_l2 = ?');
+    bind.push(params.categoryL2);
   }
   if (params.motherTypeL3) {
     clauses.push('mother_type_l3 = ?');
@@ -726,6 +767,131 @@ export async function queryRealQuestions(params: {
     [...bind, limit]
   );
   return rows.map(mapRowToRealQuestion);
+}
+
+/**
+ * 按 AI 对话生成的组题规格从本地真题库智能抽题：
+ * 优先抽取【未做过】及【曾做错】的近年高质量真题（若带图题型如“图形推理”则优先返回含高清配图的题目）
+ */
+export async function selectSmartQuestionsForDrill(
+  specs: PracticeDrillSpec[],
+  excludeQids: string[] = []
+): Promise<RealQuestion[]> {
+  const chosenMap = new Map<string, RealQuestion>();
+  const excluded = new Set<string>(excludeQids);
+
+  for (const spec of specs) {
+    const need = Math.max(1, Math.min(30, Math.round(spec.count || 3)));
+    const poolSize = Math.max(25, need * 6);
+    const candidates: RealQuestion[] = [];
+    const seenLocal = new Set<string>();
+
+    const appendUnique = (list: RealQuestion[]) => {
+      for (const q of list) {
+        if (!excluded.has(q.qid) && !chosenMap.has(q.qid) && !seenLocal.has(q.qid)) {
+          seenLocal.add(q.qid);
+          candidates.push(q);
+        }
+      }
+    };
+
+    // 第1级：精确匹配 moduleL1 + categoryL2 + motherTypeL3 + keyword
+    if (spec.motherTypeL3 || spec.keyword) {
+      appendUnique(
+        await queryRealQuestions({
+          moduleL1: spec.moduleL1 || '全部',
+          categoryL2: spec.categoryL2,
+          motherTypeL3: spec.motherTypeL3,
+          keyword: spec.keyword,
+          limit: poolSize,
+        })
+      );
+    }
+
+    // 第2级：若精确母题/关键词不足，放宽到同一二级题型 categoryL2（例如「图形推理」「逻辑填空」）
+    if (candidates.length < need && spec.categoryL2) {
+      appendUnique(
+        await queryRealQuestions({
+          moduleL1: spec.moduleL1 || '全部',
+          categoryL2: spec.categoryL2,
+          limit: poolSize,
+        })
+      );
+    }
+
+    // 第3级：放宽到同一一级模块 moduleL1
+    if (candidates.length < need && spec.moduleL1) {
+      appendUnique(
+        await queryRealQuestions({
+          moduleL1: spec.moduleL1,
+          limit: poolSize,
+        })
+      );
+    }
+
+    // 第4级：若排除最近刷过题后仍不足，允许回退重抽
+    if (candidates.length < need) {
+      const fallback = await queryRealQuestions({
+        moduleL1: spec.moduleL1 || '全部',
+        categoryL2: spec.categoryL2,
+        limit: need * 3,
+      });
+      for (const q of fallback) {
+        if (!chosenMap.has(q.qid) && !seenLocal.has(q.qid)) {
+          seenLocal.add(q.qid);
+          candidates.push(q);
+        }
+      }
+    }
+
+    const pMap = await getPracticeSummaryMapForRealQuestions(candidates.map((c) => c.qid));
+
+    // 排序权重：未刷过/曾刷错优先 + 带图题型有图优先 + 适度随机打散保证每次出题新鲜感
+    const ranked = candidates
+      .map((q) => {
+        const stat = pMap[q.qid];
+        let priority = 0;
+        if (!stat || stat.count === 0) priority += 50; // 未做过的新题最优先
+        else if (stat.lastCorrect === false) priority += 60; // 曾做错的题高优巩固
+        else priority -= 25; // 已做对的降权
+
+        if (q.categoryL2 === '图形推理' && q.stemImages.length > 0) {
+          priority += 80; // 图推题优先选带高清原图的题目！
+        }
+        if (q.answer) {
+          priority += 20; // 有明确标准答案优先
+        }
+        priority += Math.random() * 16; // 同优先级随机抽样
+        return { q, priority };
+      })
+      .sort((a, b) => b.priority - a.priority);
+
+    for (const item of ranked.slice(0, need)) {
+      chosenMap.set(item.q.qid, item.q);
+    }
+  }
+
+  return Array.from(chosenMap.values());
+}
+
+export async function loadActiveDrillSession(): Promise<ActiveDrillSession | null> {
+  const raw = await getSettingValue('active_ai_drill_session_v1');
+  return safeJsonParse<ActiveDrillSession | null>(raw, null);
+}
+
+export async function saveActiveDrillSession(
+  session: ActiveDrillSession | null
+): Promise<void> {
+  await setSettingValue('active_ai_drill_session_v1', session ? JSON.stringify(session) : '');
+}
+
+export async function loadHomeCoachHistory(): Promise<HomeCoachTurn[]> {
+  const raw = await getSettingValue('home_coach_history_v1');
+  return safeJsonParse<HomeCoachTurn[]>(raw, []);
+}
+
+export async function saveHomeCoachHistory(turns: HomeCoachTurn[]): Promise<void> {
+  await setSettingValue('home_coach_history_v1', JSON.stringify(turns.slice(-24)));
 }
 
 // ============================================================================

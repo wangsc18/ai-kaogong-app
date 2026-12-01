@@ -11,14 +11,22 @@ import { Ionicons } from '@expo/vector-icons';
 import { PdfQuestionImportModal } from '../components/PdfQuestionImportModal';
 import { QuestionView } from '../components/QuestionView';
 import { ModuleBadge } from '../components/TagBadge';
-import { queryRealQuestions, recordPracticeAttempt } from '../db/database';
+import {
+  queryRealQuestions,
+  recordPracticeAttempt,
+  saveActiveDrillSession,
+  selectSmartQuestionsForDrill,
+} from '../db/database';
 import { KAOGONG_TAXONOMY, MODULES_L1 } from '../taxonomy/kaogongTaxonomy';
-import { ModuleL1, RealQuestion } from '../types/models';
+import { ActiveDrillSession, ModuleL1, RealQuestion } from '../types/models';
 
 interface Props {
   refreshTick: number;
   totalCount: number;
   activePackName: string;
+  activeDrillSession?: ActiveDrillSession | null;
+  drillFocusSeq?: number;
+  onUpdateDrillSession?: (next: ActiveDrillSession | null) => void;
   presetFilter?: {
     moduleL1: ModuleL1;
     motherTypeL3?: string;
@@ -31,9 +39,15 @@ export function QuestionBankScreen({
   refreshTick,
   totalCount,
   activePackName,
+  activeDrillSession,
+  drillFocusSeq,
+  onUpdateDrillSession,
   presetFilter,
   onDataChanged,
 }: Props) {
+  const [viewMode, setViewMode] = useState<'ai_drill' | 'all_bank'>(
+    activeDrillSession?.questions?.length ? 'ai_drill' : 'all_bank'
+  );
   const [moduleFilter, setModuleFilter] = useState<ModuleL1 | '全部'>('全部');
   const [motherFilter, setMotherFilter] = useState<string>('');
   const [keyword, setKeyword] = useState<string>('');
@@ -41,8 +55,22 @@ export function QuestionBankScreen({
   const [expandedQid, setExpandedQid] = useState<string | null>(null);
   const [pdfImportVisible, setPdfImportVisible] = useState(false);
 
+  // 当首页 AI 生成新题单或点击“去刷题”时，自动切换到「AI 定制刷题单」并展开第一道未做题！
+  useEffect(() => {
+    if (activeDrillSession && activeDrillSession.questions.length > 0) {
+      setViewMode('ai_drill');
+      const firstUndone =
+        activeDrillSession.questions.find(
+          (q) => !activeDrillSession.completedMap?.[q.qid]
+        ) || activeDrillSession.questions[0];
+      setExpandedQid(firstUndone?.qid || null);
+    }
+  }, [activeDrillSession?.id, drillFocusSeq]);
+
+  // 当从讲义章节点击“刷本章真题”跳转过来时，切到全库检索模式
   useEffect(() => {
     if (!presetFilter) return;
+    setViewMode('all_bank');
     setModuleFilter(presetFilter.moduleL1);
     const allMothers = Object.values(KAOGONG_TAXONOMY[presetFilter.moduleL1]).flat();
     const rawTarget = (presetFilter.motherTypeL3 || '').trim();
@@ -72,14 +100,71 @@ export function QuestionBankScreen({
     loadQuestions();
   }, [loadQuestions, refreshTick]);
 
+  const handleDrillQuestionAttempt = async (
+    q: RealQuestion,
+    res: { selectedAnswer: string; isCorrect: boolean; timeSpentSec: number }
+  ) => {
+    await recordPracticeAttempt({
+      id: `pl_drill_${Date.now()}`,
+      targetType: 'real_question',
+      targetId: q.qid,
+      selectedAnswer: res.selectedAnswer,
+      isCorrect: res.isCorrect,
+      timeSpentSec: res.timeSpentSec,
+      createdAt: Date.now(),
+    });
+
+    if (activeDrillSession) {
+      const nextSession: ActiveDrillSession = {
+        ...activeDrillSession,
+        completedMap: {
+          ...(activeDrillSession.completedMap || {}),
+          [q.qid]: res,
+        },
+      };
+      await saveActiveDrillSession(nextSession);
+      onUpdateDrillSession?.(nextSession);
+    }
+  };
+
+  const handleRefreshSameSpecDrill = async () => {
+    if (!activeDrillSession?.specs?.length) return;
+    const prevQids = activeDrillSession.questions.map((q) => q.qid);
+    const nextQs = await selectSmartQuestionsForDrill(
+      activeDrillSession.specs,
+      prevQids
+    );
+    if (!nextQs.length) return;
+    const now = Date.now();
+    const nextSession: ActiveDrillSession = {
+      ...activeDrillSession,
+      id: `drill_${now}`,
+      questions: nextQs,
+      completedMap: {},
+      createdAt: now,
+    };
+    await saveActiveDrillSession(nextSession);
+    onUpdateDrillSession?.(nextSession);
+    setExpandedQid(nextQs[0].qid);
+  };
+
   const availableMothers =
     moduleFilter === '全部'
       ? []
       : Object.values(KAOGONG_TAXONOMY[moduleFilter]).flat();
 
+  const hasDrill = Boolean(activeDrillSession && activeDrillSession.questions.length > 0);
+  const drillDoneCount = activeDrillSession
+    ? Object.keys(activeDrillSession.completedMap || {}).length
+    : 0;
+  const drillCorrectCount = activeDrillSession
+    ? Object.values(activeDrillSession.completedMap || {}).filter((v) => v.isCorrect)
+        .length
+    : 0;
+
   return (
     <View style={styles.container}>
-      {/* 顶部题库状态与 FTS5 搜索栏 */}
+      {/* 顶部题库状态栏与模式切换 */}
       <View style={styles.headerBox}>
         <View style={styles.packStatusRow}>
           <Text style={styles.packTitle} numberOfLines={1}>
@@ -94,127 +179,311 @@ export function QuestionBankScreen({
           </Pressable>
         </View>
 
-        <View style={styles.searchBox}>
-          <Ionicons name="search" size={16} color="#9CA3AF" />
-          <TextInput
-            style={styles.searchInput}
-            placeholder="全文秒搜：如 相得益彰 / 两期比重差 / 新质生产力"
-            value={keyword}
-            onChangeText={setKeyword}
-          />
-          {keyword ? (
-            <Pressable onPress={() => setKeyword('')}>
-              <Ionicons name="close-circle" size={16} color="#9CA3AF" />
-            </Pressable>
-          ) : null}
-        </View>
-
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
-          {(['全部', ...MODULES_L1] as const).map((m) => {
-            const active = moduleFilter === m;
-            return (
-              <Pressable
-                key={m}
-                style={[styles.chip, active && styles.chipActive]}
-                onPress={() => {
-                  setModuleFilter(m);
-                  setMotherFilter('');
-                }}
+        {hasDrill ? (
+          <View style={styles.modeSegRow}>
+            <Pressable
+              style={[
+                styles.modeSegBtn,
+                viewMode === 'ai_drill' && styles.modeSegBtnActive,
+              ]}
+              onPress={() => setViewMode('ai_drill')}
+            >
+              <Text
+                style={[
+                  styles.modeSegText,
+                  viewMode === 'ai_drill' && styles.modeSegTextActive,
+                ]}
               >
-                <Text style={[styles.chipText, active && styles.chipTextActive]}>{m}</Text>
-              </Pressable>
+                🎯 AI 定制刷题单 ({drillDoneCount}/{activeDrillSession!.questions.length})
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.modeSegBtn,
+                viewMode === 'all_bank' && styles.modeSegBtnActive,
+              ]}
+              onPress={() => setViewMode('all_bank')}
+            >
+              <Text
+                style={[
+                  styles.modeSegText,
+                  viewMode === 'all_bank' && styles.modeSegTextActive,
+                ]}
+              >
+                📚 全库自由检索
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {(!hasDrill || viewMode === 'all_bank') && (
+          <>
+            <View style={styles.searchBox}>
+              <Ionicons name="search" size={16} color="#9CA3AF" />
+              <TextInput
+                style={styles.searchInput}
+                placeholder="全文秒搜：如 相得益彰 / 两期比重差 / 新质生产力"
+                value={keyword}
+                onChangeText={setKeyword}
+              />
+              {keyword ? (
+                <Pressable onPress={() => setKeyword('')}>
+                  <Ionicons name="close-circle" size={16} color="#9CA3AF" />
+                </Pressable>
+              ) : null}
+            </View>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.chipRow}
+            >
+              {(['全部', ...MODULES_L1] as const).map((m) => {
+                const active = moduleFilter === m;
+                return (
+                  <Pressable
+                    key={m}
+                    style={[styles.chip, active && styles.chipActive]}
+                    onPress={() => {
+                      setModuleFilter(m);
+                      setMotherFilter('');
+                    }}
+                  >
+                    <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                      {m}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {availableMothers.length > 0 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.chipRow}
+              >
+                <Pressable
+                  style={[styles.subChip, !motherFilter && styles.subChipActive]}
+                  onPress={() => setMotherFilter('')}
+                >
+                  <Text
+                    style={[
+                      styles.subChipText,
+                      !motherFilter && styles.subChipTextActive,
+                    ]}
+                  >
+                    全部母题
+                  </Text>
+                </Pressable>
+                {availableMothers.map((l3) => {
+                  const active = motherFilter === l3;
+                  return (
+                    <Pressable
+                      key={l3}
+                      style={[styles.subChip, active && styles.subChipActive]}
+                      onPress={() => setMotherFilter(l3)}
+                    >
+                      <Text
+                        style={[styles.subChipText, active && styles.subChipTextActive]}
+                      >
+                        {l3}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
+          </>
+        )}
+      </View>
+
+      {/* 内容区：AI 定制刷题单模式 vs 全库自由检索模式 */}
+      {hasDrill && viewMode === 'ai_drill' ? (
+        <ScrollView contentContainerStyle={styles.listBody}>
+          <View style={styles.drillBannerCard}>
+            <View style={styles.drillBannerTop}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.drillBannerTitle}>
+                  🤖 {activeDrillSession!.title}
+                </Text>
+                <Text style={styles.drillBannerNote}>
+                  {activeDrillSession!.coachNote}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.drillStatsRow}>
+              <Text style={styles.drillStatsText}>
+                进度：{drillDoneCount} / {activeDrillSession!.questions.length} 题 · 答对{' '}
+                {drillCorrectCount} 题
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <Pressable
+                  style={styles.drillMiniBtn}
+                  onPress={handleRefreshSameSpecDrill}
+                >
+                  <Ionicons name="refresh" size={13} color="#E0E7FF" />
+                  <Text style={styles.drillMiniBtnText}>再换一组</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.drillMiniBtn, { backgroundColor: 'rgba(255,255,255,0.12)' }]}
+                  onPress={async () => {
+                    await saveActiveDrillSession(null);
+                    onUpdateDrillSession?.(null);
+                    setViewMode('all_bank');
+                  }}
+                >
+                  <Text style={styles.drillMiniBtnText}>结束题单</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+
+          {activeDrillSession!.questions.map((q, idx) => {
+            const isOpen = expandedQid === q.qid;
+            const doneInfo = activeDrillSession!.completedMap?.[q.qid];
+            const nextQ = activeDrillSession!.questions[idx + 1];
+
+            return (
+              <View key={q.qid} style={styles.qCard}>
+                <Pressable
+                  style={styles.qCardHeader}
+                  onPress={() => setExpandedQid(isOpen ? null : q.qid)}
+                >
+                  <View style={{ flex: 1, gap: 5 }}>
+                    <View style={styles.qMetaRow}>
+                      <Text style={styles.seqPill}>第 {idx + 1} 题</Text>
+                      <ModuleBadge module={q.moduleL1} />
+                      <Text style={styles.motherText} numberOfLines={1}>
+                        {q.motherTypeL3}
+                      </Text>
+                      {doneInfo ? (
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: '800',
+                            color: doneInfo.isCorrect ? '#059669' : '#DC2626',
+                          }}
+                        >
+                          {doneInfo.isCorrect ? '✓ 答对' : `✗ 错选${doneInfo.selectedAnswer}`}
+                        </Text>
+                      ) : (
+                        <Text style={styles.yearText}>待作答</Text>
+                      )}
+                    </View>
+                    {!isOpen ? (
+                      <Text style={styles.stemPreview} numberOfLines={2}>
+                        {q.stem}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <Ionicons
+                    name={isOpen ? 'chevron-up' : 'chevron-down'}
+                    size={18}
+                    color="#6B7280"
+                  />
+                </Pressable>
+
+                {isOpen ? (
+                  <View style={styles.expandedWrap}>
+                    <QuestionView
+                      sourceBadge={q.sourceExam}
+                      materialText={q.materialText}
+                      materialImages={q.materialImages}
+                      stemText={q.stem}
+                      stemImages={q.stemImages}
+                      options={q.options}
+                      correctAnswer={q.answer}
+                      fastTips={q.fastTips}
+                      analysisText={q.officialAnalysis}
+                      defaultRevealAnswer={false}
+                      onAttemptComplete={(res) => handleDrillQuestionAttempt(q, res)}
+                    />
+                    {doneInfo && nextQ ? (
+                      <Pressable
+                        style={styles.nextQuestionBtn}
+                        onPress={() => setExpandedQid(nextQ.qid)}
+                      >
+                        <Text style={styles.nextQuestionBtnText}>
+                          继续做第 {idx + 2} 题 →
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
             );
           })}
         </ScrollView>
-
-        {availableMothers.length > 0 ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
-            <Pressable
-              style={[styles.subChip, !motherFilter && styles.subChipActive]}
-              onPress={() => setMotherFilter('')}
-            >
-              <Text style={[styles.subChipText, !motherFilter && styles.subChipTextActive]}>
-                全部母题
-              </Text>
-            </Pressable>
-            {availableMothers.map((l3) => {
-              const active = motherFilter === l3;
-              return (
+      ) : (
+        /* 全库自由检索列表 */
+        <ScrollView contentContainerStyle={styles.listBody}>
+          {questions.map((q) => {
+            const isOpen = expandedQid === q.qid;
+            return (
+              <View key={q.qid} style={styles.qCard}>
                 <Pressable
-                  key={l3}
-                  style={[styles.subChip, active && styles.subChipActive]}
-                  onPress={() => setMotherFilter(l3)}
+                  style={styles.qCardHeader}
+                  onPress={() => setExpandedQid(isOpen ? null : q.qid)}
                 >
-                  <Text style={[styles.subChipText, active && styles.subChipTextActive]}>
-                    {l3}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        ) : null}
-      </View>
-
-      {/* 真题折叠练习列表 */}
-      <ScrollView contentContainerStyle={styles.listBody}>
-        {questions.map((q) => {
-          const isOpen = expandedQid === q.qid;
-          return (
-            <View key={q.qid} style={styles.qCard}>
-              <Pressable
-                style={styles.qCardHeader}
-                onPress={() => setExpandedQid(isOpen ? null : q.qid)}
-              >
-                <View style={{ flex: 1, gap: 5 }}>
-                  <View style={styles.qMetaRow}>
-                    <ModuleBadge module={q.moduleL1} />
-                    <Text style={styles.motherText} numberOfLines={1}>
-                      {q.motherTypeL3}
-                    </Text>
-                    <Text style={styles.yearText}>{q.year}·{q.province}</Text>
+                  <View style={{ flex: 1, gap: 5 }}>
+                    <View style={styles.qMetaRow}>
+                      <ModuleBadge module={q.moduleL1} />
+                      <Text style={styles.motherText} numberOfLines={1}>
+                        {q.motherTypeL3}
+                      </Text>
+                      <Text style={styles.yearText}>
+                        {q.year}·{q.province}
+                      </Text>
+                    </View>
+                    {!isOpen ? (
+                      <Text style={styles.stemPreview} numberOfLines={2}>
+                        {q.stem}
+                      </Text>
+                    ) : null}
                   </View>
-                  {!isOpen ? (
-                    <Text style={styles.stemPreview} numberOfLines={2}>
-                      {q.stem}
-                    </Text>
-                  ) : null}
-                </View>
-                <Ionicons
-                  name={isOpen ? 'chevron-up' : 'chevron-down'}
-                  size={18}
-                  color="#6B7280"
-                />
-              </Pressable>
-
-              {isOpen ? (
-                <View style={styles.expandedWrap}>
-                  <QuestionView
-                    sourceBadge={q.sourceExam}
-                    materialText={q.materialText}
-                    stemText={q.stem}
-                    options={q.options}
-                    correctAnswer={q.answer}
-                    fastTips={q.fastTips}
-                    analysisText={q.officialAnalysis}
-                    defaultRevealAnswer={false}
-                    onAttemptComplete={async (res) => {
-                      await recordPracticeAttempt({
-                        id: `pl_bank_${Date.now()}`,
-                        targetType: 'real_question',
-                        targetId: q.qid,
-                        selectedAnswer: res.selectedAnswer,
-                        isCorrect: res.isCorrect,
-                        timeSpentSec: res.timeSpentSec,
-                        createdAt: Date.now(),
-                      });
-                    }}
+                  <Ionicons
+                    name={isOpen ? 'chevron-up' : 'chevron-down'}
+                    size={18}
+                    color="#6B7280"
                   />
-                </View>
-              ) : null}
-            </View>
-          );
-        })}
-      </ScrollView>
+                </Pressable>
+
+                {isOpen ? (
+                  <View style={styles.expandedWrap}>
+                    <QuestionView
+                      sourceBadge={q.sourceExam}
+                      materialText={q.materialText}
+                      materialImages={q.materialImages}
+                      stemText={q.stem}
+                      stemImages={q.stemImages}
+                      options={q.options}
+                      correctAnswer={q.answer}
+                      fastTips={q.fastTips}
+                      analysisText={q.officialAnalysis}
+                      defaultRevealAnswer={false}
+                      onAttemptComplete={async (res) => {
+                        await recordPracticeAttempt({
+                          id: `pl_bank_${Date.now()}`,
+                          targetType: 'real_question',
+                          targetId: q.qid,
+                          selectedAnswer: res.selectedAnswer,
+                          isCorrect: res.isCorrect,
+                          timeSpentSec: res.timeSpentSec,
+                          createdAt: Date.now(),
+                        });
+                      }}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </ScrollView>
+      )}
+
       <PdfQuestionImportModal
         visible={pdfImportVisible}
         onClose={() => setPdfImportVisible(false)}
@@ -252,11 +521,6 @@ const styles = StyleSheet.create({
     color: '#374151',
     flex: 1,
   },
-  packCount: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#4F46E5',
-  },
   importPdfBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -270,6 +534,35 @@ const styles = StyleSheet.create({
     fontSize: 11.8,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  modeSegRow: {
+    flexDirection: 'row',
+    backgroundColor: '#F3F4F6',
+    marginHorizontal: 14,
+    borderRadius: 10,
+    padding: 3,
+  },
+  modeSegBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  modeSegBtnActive: {
+    backgroundColor: '#FFFFFF',
+    shadowColor: '#000',
+    shadowOpacity: 0.06,
+    shadowRadius: 2,
+    elevation: 1,
+  },
+  modeSegText: {
+    fontSize: 12.2,
+    fontWeight: '600',
+    color: '#6B7280',
+  },
+  modeSegTextActive: {
+    color: '#4F46E5',
+    fontWeight: '800',
   },
   searchBox: {
     flexDirection: 'row',
@@ -333,6 +626,63 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
     gap: 10,
   },
+  drillBannerCard: {
+    backgroundColor: '#312E81',
+    borderRadius: 14,
+    padding: 14,
+    gap: 10,
+  },
+  drillBannerTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  drillBannerTitle: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  drillBannerNote: {
+    fontSize: 12.2,
+    color: '#E0E7FF',
+    marginTop: 4,
+    lineHeight: 18,
+  },
+  drillStatsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.14)',
+  },
+  drillStatsText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#6EE7B7',
+  },
+  drillMiniBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#4F46E5',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 7,
+  },
+  drillMiniBtnText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  seqPill: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    backgroundColor: '#4F46E5',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
   qCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 13,
@@ -370,5 +720,19 @@ const styles = StyleSheet.create({
   expandedWrap: {
     paddingHorizontal: 10,
     paddingBottom: 10,
+  },
+  nextQuestionBtn: {
+    marginTop: 8,
+    backgroundColor: '#EEF2FF',
+    paddingVertical: 10,
+    borderRadius: 9,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+  },
+  nextQuestionBtnText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#4F46E5',
   },
 });

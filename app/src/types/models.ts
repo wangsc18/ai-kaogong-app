@@ -264,5 +264,44 @@ export interface AppPracticeSnapshot {
     practicedCount: number;
     accuracyPercent: number;
   }>;
-  weakMotherTypes: string[];
+    weakMotherTypes: string[];
+}
+
+// ============================================================================
+// 首页 AI 伴学对话出题 & 刷题页定制题单同步模型
+// ============================================================================
+
+export interface PracticeDrillSpec {
+  moduleL1?: ModuleL1;
+  categoryL2?: string;
+  motherTypeL3?: string;
+  keyword?: string;
+  count: number;
+}
+
+export interface ActiveDrillSession {
+  id: string;
+  title: string;
+  coachNote: string;
+  specs: PracticeDrillSpec[];
+  questions: RealQuestion[];
+  completedMap: Record<
+    string,
+    {
+      selectedAnswer: string;
+      isCorrect: boolean;
+      timeSpentSec: number;
+    }
+  >;
+  createdAt: number;
+}
+
+export interface HomeCoachTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  drillSessionId?: string;
+  drillTitle?: string;
+  drillCount?: number;
+  timestamp: number;
 }
