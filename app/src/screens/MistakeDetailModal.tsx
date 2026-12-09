@@ -333,6 +333,9 @@ export function MistakeDetailModal({ mistake, visible, onClose, onUpdated }: Pro
                         {isOpen ? (
                           <View style={styles.simExpandedBody}>
                             <QuestionView
+                              moduleL1={rec.question.moduleL1}
+                              categoryL2={rec.question.categoryL2}
+                              motherTypeL3={rec.question.motherTypeL3}
                               materialText={rec.question.materialText}
                               materialImages={rec.question.materialImages}
                               stemText={rec.question.stem}
@@ -342,6 +345,7 @@ export function MistakeDetailModal({ mistake, visible, onClose, onUpdated }: Pro
                               fastTips={rec.question.fastTips}
                               analysisText={rec.question.officialAnalysis}
                               defaultRevealAnswer={false}
+                              enableInlineTutor
                               onAttemptComplete={(res) =>
                                 handleSimilarAttemptComplete(rec.question.qid, res)
                               }

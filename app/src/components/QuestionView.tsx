@@ -1,17 +1,26 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   Image,
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { QuestionOption } from '../types/models';
+import { askQuestionInlineTutor } from '../ai/aiClient';
+import { loadAISettings } from '../db/database';
+import { ChatTurn, ModuleL1, QuestionOption } from '../types/models';
 
 export interface QuestionViewProps {
   sourceBadge?: string;
+  moduleL1?: ModuleL1;
+  categoryL2?: string;
+  motherTypeL3?: string;
   materialText?: string | null;
   materialImageUri?: string | null;
   materialImages?: string[];
@@ -23,6 +32,8 @@ export interface QuestionViewProps {
   options: QuestionOption[];
   correctAnswer: string;
   previousWrongAnswer?: string;
+  /** 若该题在当前定制题单中已作答过，重新展开时自动恢复之前选的选项与揭晓状态 */
+  initialSelectedAnswer?: string | null;
   fastTips?: string;
   analysisText?: string;
   /** 是否默认直接展开答案解析（错题浏览模式 vs 遮挡刷题模式） */
@@ -32,10 +43,25 @@ export interface QuestionViewProps {
     isCorrect: boolean;
     timeSpentSec: number;
   }) => void;
+  /** 刷题页做错时一键加入错题本能力 */
+  isSavedToMistakes?: boolean;
+  onAddToMistakes?: (
+    wrongAnswer: string,
+    timeSpentSec: number,
+    chatHistory: ChatTurn[]
+  ) => void | Promise<void>;
+  onOpenSavedMistake?: () => void;
+  /** 是否在解析区下方开启「当场追问 AI 私教」面板 */
+  enableInlineTutor?: boolean;
+  initialChatHistory?: ChatTurn[];
+  onInlineChatChange?: (nextHistory: ChatTurn[]) => void;
 }
 
 export function QuestionView({
   sourceBadge,
+  moduleL1,
+  categoryL2,
+  motherTypeL3,
   materialText,
   materialImageUri,
   materialImages,
@@ -46,31 +72,65 @@ export function QuestionView({
   options,
   correctAnswer,
   previousWrongAnswer,
+  initialSelectedAnswer,
   fastTips,
   analysisText,
   defaultRevealAnswer = false,
   onAttemptComplete,
+  isSavedToMistakes = false,
+  onAddToMistakes,
+  onOpenSavedMistake,
+  enableInlineTutor = false,
+  initialChatHistory,
+  onInlineChatChange,
 }: QuestionViewProps) {
-  const [selected, setSelected] = useState<string | null>(null);
-  const [revealed, setRevealed] = useState<boolean>(defaultRevealAnswer);
+  const normInitSel = initialSelectedAnswer ? initialSelectedAnswer.trim().toUpperCase() : null;
+  const normCorrect = (correctAnswer || '').trim().toUpperCase();
+  const [selected, setSelected] = useState<string | null>(normInitSel);
+  const [revealed, setRevealed] = useState<boolean>(
+    defaultRevealAnswer || Boolean(normInitSel)
+  );
+  const [addingMistake, setAddingMistake] = useState<boolean>(false);
+  const [inlineChat, setInlineChat] = useState<ChatTurn[]>(initialChatHistory || []);
+  const [tutorOpen, setTutorOpen] = useState<boolean>(
+    Boolean(
+      (initialChatHistory && initialChatHistory.length > 0) ||
+        (normInitSel && normInitSel !== normCorrect)
+    )
+  );
+  const [tutorInput, setTutorInput] = useState<string>('');
+  const [tutorBusy, setTutorBusy] = useState<boolean>(false);
   const [showCapturedPhoto, setShowCapturedPhoto] = useState<boolean>(
     Boolean(capturedStemImageUri && !isMatchedCleanQuestion)
   );
   const [expandMaterial, setExpandMaterial] = useState<boolean>(true);
   const [zoomImageUri, setZoomImageUri] = useState<string | null>(null);
   const startTimeRef = useRef<number>(Date.now());
+  const elapsedSecRef = useRef<number>(0);
 
   useEffect(() => {
-    setSelected(null);
-    setRevealed(defaultRevealAnswer);
+    const initSel = initialSelectedAnswer ? initialSelectedAnswer.trim().toUpperCase() : null;
+    const targetCorrect = (correctAnswer || '').trim().toUpperCase();
+    setSelected(initSel);
+    setRevealed(defaultRevealAnswer || Boolean(initSel));
+    setInlineChat(initialChatHistory || []);
+    setTutorOpen(
+      Boolean(
+        (initialChatHistory && initialChatHistory.length > 0) ||
+          (initSel && initSel !== targetCorrect)
+      )
+    );
+    setTutorInput('');
     setShowCapturedPhoto(Boolean(capturedStemImageUri && !isMatchedCleanQuestion));
     startTimeRef.current = Date.now();
+    elapsedSecRef.current = 0;
   }, [
     sourceBadge,
     stemText,
     stemImages?.[0],
     correctAnswer,
     defaultRevealAnswer,
+    initialSelectedAnswer,
     capturedStemImageUri,
     isMatchedCleanQuestion,
   ]);
@@ -78,14 +138,68 @@ export function QuestionView({
   const handleSelectOption = (key: string) => {
     if (revealed) return;
     const elapsedSec = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
-    setSelected(key);
+    elapsedSecRef.current = elapsedSec;
+    const upperKey = key.toUpperCase();
+    setSelected(upperKey);
     setRevealed(true);
-    const isCorrect = key.toUpperCase() === (correctAnswer || '').trim().toUpperCase();
+    const isCorrect = upperKey === normCorrect;
+    if (!isCorrect && enableInlineTutor) {
+      setTutorOpen(true);
+    }
     onAttemptComplete?.({
-      selectedAnswer: key,
+      selectedAnswer: upperKey,
       isCorrect,
       timeSpentSec: elapsedSec,
     });
+  };
+
+  const handleSendInlineQuestion = async (presetQ?: string) => {
+    const qText = (presetQ ?? tutorInput).trim();
+    if (!qText || tutorBusy) return;
+    setTutorBusy(true);
+    setTutorOpen(true);
+
+    const now = Date.now();
+    const userTurn: ChatTurn = { role: 'user', content: qText, timestamp: now };
+    const optimistic = [...inlineChat, userTurn];
+    setInlineChat(optimistic);
+    if (!presetQ) setTutorInput('');
+
+    try {
+      const settings = await loadAISettings();
+      const reply = await askQuestionInlineTutor({
+        moduleL1,
+        categoryL2,
+        motherTypeL3,
+        materialText,
+        materialImages,
+        stemText,
+        stemImages,
+        options,
+        correctAnswer: normCorrect,
+        mySelectedAnswer: selected || previousWrongAnswer || null,
+        fastTips,
+        analysisText,
+        chatHistory: inlineChat,
+        userQuestion: qText,
+        settings,
+      });
+      const aiTurn: ChatTurn = {
+        role: 'assistant',
+        content: reply,
+        timestamp: Date.now(),
+      };
+      const updated = [...optimistic, aiTurn];
+      setInlineChat(updated);
+      onInlineChatChange?.(updated);
+    } catch (err: any) {
+      // 恢复到发送前的聊天记录并保留输入文本，方便配置好 Key 后重发
+      setInlineChat(inlineChat);
+      if (!presetQ) setTutorInput(qText);
+      Alert.alert('AI 答疑提示', err?.message || String(err));
+    } finally {
+      setTutorBusy(false);
+    }
   };
 
   return (
@@ -258,16 +372,16 @@ export function QuestionView({
         <View style={styles.analysisCard}>
           <View style={styles.ansSummaryRow}>
             <Text style={styles.ansSummaryText}>
-              标准答案：<Text style={styles.ansGreen}>{correctAnswer || '?'}</Text>
+              标准答案：<Text style={styles.ansGreen}>{normCorrect || '?'}</Text>
             </Text>
             {selected ? (
               <Text
                 style={[
                   styles.attemptTag,
-                  selected === correctAnswer ? styles.attemptRight : styles.attemptWrong,
+                  selected === normCorrect ? styles.attemptRight : styles.attemptWrong,
                 ]}
               >
-                本次作答：{selected}（{selected === correctAnswer ? '正确' : '答错'}）
+                本次作答：{selected}（{selected === normCorrect ? '正确' : '答错'}）
               </Text>
             ) : previousWrongAnswer ? (
               <Text style={[styles.attemptTag, styles.attemptWrong]}>
@@ -275,6 +389,56 @@ export function QuestionView({
               </Text>
             ) : null}
           </View>
+
+          {/* 刷题页做错（或没思路/有追问）时：一键加入错题本 */}
+          {onAddToMistakes ? (
+            isSavedToMistakes ? (
+              <View style={styles.savedMistakeBanner}>
+                <View style={styles.savedMistakeLeft}>
+                  <Ionicons name="checkmark-circle" size={17} color="#059669" />
+                  <Text style={styles.savedMistakeText}>
+                    已收入错题本（已纳入记忆曲线复习）
+                  </Text>
+                </View>
+                {onOpenSavedMistake ? (
+                  <Pressable
+                    style={styles.openSavedMistakeBtn}
+                    onPress={onOpenSavedMistake}
+                  >
+                    <Text style={styles.openSavedMistakeBtnText}>错题卡 →</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : !selected || selected !== normCorrect || inlineChat.length > 0 ? (
+              <Pressable
+                style={[styles.addToMistakeBtn, addingMistake && { opacity: 0.65 }]}
+                disabled={addingMistake}
+                onPress={async () => {
+                  if (addingMistake) return;
+                  setAddingMistake(true);
+                  try {
+                    const spent =
+                      elapsedSecRef.current ||
+                      Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
+                    await onAddToMistakes(selected || '', spent, inlineChat);
+                  } finally {
+                    setAddingMistake(false);
+                  }
+                }}
+              >
+                <Ionicons name="bookmark" size={15} color="#FFFFFF" />
+                <Text style={styles.addToMistakeBtnText}>
+                  {addingMistake
+                    ? '正在收入错题本...'
+                    : selected && selected !== normCorrect
+                    ? `答错了（错选 ${selected}）· 一键加入错题本`
+                    : !selected
+                    ? '没思路 · 一键加入错题本'
+                    : '连同答疑记录加入错题本'}
+                </Text>
+              </Pressable>
+            ) : null
+          ) : null}
 
           {fastTips ? (
             <View style={styles.fastTipBanner}>
@@ -288,6 +452,102 @@ export function QuestionView({
               <Text style={styles.detailTitle}>实战拆解步骤</Text>
               <Text style={styles.detailBody}>{analysisText}</Text>
             </View>
+          ) : null}
+
+          {/* 当场追问 AI 私教多轮答疑区 */}
+          {enableInlineTutor ? (
+            !tutorOpen && inlineChat.length === 0 ? (
+              <Pressable
+                style={styles.openTutorToggleBtn}
+                onPress={() => setTutorOpen(true)}
+              >
+                <Ionicons name="chatbubble-ellipses-outline" size={15} color="#4F46E5" />
+                <Text style={styles.openTutorToggleText}>
+                  对本题还有疑问？当场追问 AI 私教
+                </Text>
+              </Pressable>
+            ) : (
+              <View style={styles.inlineTutorBox}>
+                <View style={styles.inlineTutorHeader}>
+                  <Ionicons name="sparkles" size={15} color="#4F46E5" />
+                  <Text style={styles.inlineTutorTitle}>
+                    当场追问 AI 私教
+                    {stemImages && stemImages.length > 0 ? '（已附带本题原图）' : ''}
+                  </Text>
+                </View>
+
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.inlinePromptRow}
+                >
+                  {[
+                    ...(selected && selected !== normCorrect
+                      ? [`为什么我选的 ${selected} 项不对？`]
+                      : []),
+                    '考场第一眼怎么看出破题点？',
+                    '帮我用最通俗的话再讲一遍',
+                  ].map((prompt) => (
+                    <Pressable
+                      key={prompt}
+                      style={styles.inlinePromptChip}
+                      disabled={tutorBusy}
+                      onPress={() => handleSendInlineQuestion(prompt)}
+                    >
+                      <Text style={styles.inlinePromptChipText}>{prompt}</Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+
+                {inlineChat.length > 0 ? (
+                  <View style={styles.inlineChatList}>
+                    {inlineChat.map((turn, idx) => (
+                      <View
+                        key={`${turn.timestamp}_${idx}`}
+                        style={[
+                          styles.inlineBubble,
+                          turn.role === 'user'
+                            ? styles.inlineUserBubble
+                            : styles.inlineAiBubble,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.inlineBubbleText,
+                            turn.role === 'user' && { color: '#FFFFFF' },
+                          ]}
+                        >
+                          {turn.content}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+
+                <View style={styles.inlineInputRow}>
+                  <TextInput
+                    style={styles.inlineInput}
+                    placeholder="直接问：为什么 B 属于偷换概念 / 这题怎么秒杀..."
+                    value={tutorInput}
+                    onChangeText={setTutorInput}
+                    editable={!tutorBusy}
+                    onSubmitEditing={() => handleSendInlineQuestion()}
+                    returnKeyType="send"
+                  />
+                  <Pressable
+                    style={[styles.inlineSendBtn, tutorBusy && { opacity: 0.65 }]}
+                    disabled={tutorBusy}
+                    onPress={() => handleSendInlineQuestion()}
+                  >
+                    {tutorBusy ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="send" size={15} color="#FFFFFF" />
+                    )}
+                  </Pressable>
+                </View>
+              </View>
+            )
           ) : null}
         </View>
       )}
@@ -592,5 +852,152 @@ const styles = StyleSheet.create({
     fontSize: 13.8,
     lineHeight: 21.5,
     color: '#1E293B',
+  },
+  addToMistakeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#DC2626',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+  },
+  addToMistakeBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  savedMistakeBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#6EE7B7',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  savedMistakeLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
+  },
+  savedMistakeText: {
+    fontSize: 12.2,
+    fontWeight: '700',
+    color: '#065F46',
+  },
+  openSavedMistakeBtn: {
+    backgroundColor: '#059669',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 7,
+  },
+  openSavedMistakeBtnText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  openTutorToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 9,
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1,
+    borderColor: '#DDD6FE',
+  },
+  openTutorToggleText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#5B21B6',
+  },
+  inlineTutorBox: {
+    backgroundColor: '#F5F7FF',
+    borderRadius: 11,
+    padding: 11,
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    gap: 8,
+  },
+  inlineTutorHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  inlineTutorTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#312E81',
+  },
+  inlinePromptRow: {
+    gap: 6,
+    paddingVertical: 2,
+  },
+  inlinePromptChip: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    borderRadius: 13,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  inlinePromptChipText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#4338CA',
+  },
+  inlineChatList: {
+    gap: 7,
+  },
+  inlineBubble: {
+    padding: 9,
+    borderRadius: 10,
+    maxWidth: '94%',
+  },
+  inlineUserBubble: {
+    alignSelf: 'flex-end',
+    backgroundColor: '#4F46E5',
+  },
+  inlineAiBubble: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  inlineBubbleText: {
+    fontSize: 13,
+    lineHeight: 19.5,
+    color: '#1E293B',
+  },
+  inlineInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  inlineInput: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 12.8,
+    color: '#0F172A',
+  },
+  inlineSendBtn: {
+    width: 37,
+    height: 37,
+    borderRadius: 9,
+    backgroundColor: '#4F46E5',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

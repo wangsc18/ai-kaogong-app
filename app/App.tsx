@@ -258,6 +258,7 @@ function MainApplication() {
             activeDrillSession={activeDrillSession}
             drillFocusSeq={drillFocusSeq}
             onUpdateDrillSession={(next) => setActiveDrillSession(next)}
+            onOpenMistake={(m) => setActiveMistake(m)}
             presetFilter={bankPreset}
             onDataChanged={reloadDashboard}
           />

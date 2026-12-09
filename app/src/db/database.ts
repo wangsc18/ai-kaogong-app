@@ -10,6 +10,7 @@ import {
   ActiveDrillSession,
   AISettings,
   AppPracticeSnapshot,
+  ChatTurn,
   CourseMaterialDoc,
   DashboardStats,
   ErrorReason,
@@ -993,6 +994,136 @@ export async function listMistakes(filters?: {
   const orderSql = filters?.dueOnly ? 'ORDER BY next_review_at ASC' : 'ORDER BY created_at DESC';
   const rows = await db.getAllAsync<any>(`SELECT * FROM mistakes ${whereSql} ${orderSql}`, bind);
   return rows.map(mapRowToMistake);
+}
+
+/**
+ * 批量查询一组真题 qid 中哪些已被收入个人错题本
+ */
+export async function getSavedMistakesByMatchedQids(
+  qids: string[]
+): Promise<Record<string, MistakeRecord>> {
+  if (!qids.length) return {};
+  const db = getUserDb();
+  const placeholders = qids.map(() => '?').join(',');
+  const rows = await db.getAllAsync<any>(
+    `SELECT * FROM mistakes WHERE matched_qid IN (${placeholders})`,
+    qids
+  );
+  const map: Record<string, MistakeRecord> = {};
+  for (const r of rows) {
+    const rec = mapRowToMistake(r);
+    if (rec.matchedQid) {
+      map[rec.matchedQid] = rec;
+    }
+  }
+  return map;
+}
+
+/**
+ * 将刷题页做错（或没思路）的真题一键收入个人错题本，完整保留高清配图、错选记录并排入明日 SM-2 复习队列
+ */
+export async function addRealQuestionToMistakes(params: {
+  question: RealQuestion;
+  myWrongAnswer?: string;
+  timeSpentSec?: number;
+  chatHistory?: ChatTurn[];
+}): Promise<{ record: MistakeRecord; alreadyExisted: boolean }> {
+  const {
+    question,
+    myWrongAnswer = '',
+    timeSpentSec = 0,
+    chatHistory = [],
+  } = params;
+  const db = getUserDb();
+  const existingRow = await db.getFirstAsync<any>(
+    'SELECT * FROM mistakes WHERE matched_qid = ? LIMIT 1',
+    [question.qid]
+  );
+  const now = Date.now();
+  const cleanWrong = myWrongAnswer.trim().toUpperCase();
+
+  if (existingRow) {
+    const existing = mapRowToMistake(existingRow);
+    const mergedChat =
+      chatHistory.length >= existing.chatHistory.length
+        ? chatHistory
+        : existing.chatHistory;
+    const updated: MistakeRecord = {
+      ...existing,
+      myWrongAnswer: cleanWrong || existing.myWrongAnswer,
+      stemImages: question.stemImages?.length ? question.stemImages : existing.stemImages,
+      materialImages: question.materialImages?.length
+        ? question.materialImages
+        : existing.materialImages,
+      chatHistory: mergedChat,
+      repetitions: 0,
+      intervalDays: 1,
+      nextReviewAt: now + 24 * 60 * 60 * 1000,
+      lastTimeSpentSec: timeSpentSec || existing.lastTimeSpentSec,
+      masteryStatus: 'learning',
+      updatedAt: now,
+    };
+    await upsertMistake(updated);
+    return { record: updated, alreadyExisted: true };
+  }
+
+  let defaultReason: ErrorReason = '公式方法不熟';
+  if (question.categoryL2 === '图形推理') {
+    defaultReason = '图推特征盲区';
+  } else if (
+    question.moduleL1 === '言语理解' ||
+    question.moduleL1 === '常识判断' ||
+    question.moduleL1 === '政治理论'
+  ) {
+    defaultReason = '概念成语混淆';
+  } else if (timeSpentSec >= 95) {
+    defaultReason = '耗时过长';
+  }
+
+  const anchors = Array.from(
+    new Set(
+      (question.anchorKeywords || `${question.motherTypeL3} ${question.categoryL2}`)
+        .split(/[\s,，、/]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 8);
+
+  const record: MistakeRecord = {
+    id: `mst_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    matchedQid: question.qid,
+    matchedSourceExam: question.sourceExam,
+    captureImages: {},
+    moduleL1: question.moduleL1,
+    categoryL2: question.categoryL2,
+    motherTypeL3: question.motherTypeL3,
+    anchorKeywords: anchors,
+    materialText: question.materialText || null,
+    materialImages: question.materialImages || [],
+    stemText: question.stem,
+    stemImages: question.stemImages || [],
+    options: question.options,
+    correctAnswer: (question.answer || 'A').trim().toUpperCase(),
+    myWrongAnswer: cleanWrong,
+    errorReason: defaultReason,
+    aiFastSolution:
+      question.officialAnalysis ||
+      `本题属于【${question.moduleL1} · ${question.motherTypeL3}】高频真题，标准答案为 ${question.answer}。可在下方直接向 AI 私教追问具体选项排雷与考场秒杀思路！`,
+    pitfallWarning: question.fastTips || `高频母题：${question.motherTypeL3}`,
+    chatHistory,
+    userNote: '',
+    repetitions: 0,
+    easinessFactor: 2.5,
+    intervalDays: 1,
+    nextReviewAt: now + 24 * 60 * 60 * 1000,
+    lastTimeSpentSec: timeSpentSec,
+    masteryStatus: 'learning',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await upsertMistake(record);
+  return { record, alreadyExisted: false };
 }
 
 export async function recordPracticeAttempt(log: PracticeLog): Promise<void> {

@@ -482,34 +482,124 @@ ${flattenTaxonomyText()}
   };
 }
 
+/**
+ * 通用单题当场追问 AI 私教接口（支持刷题页当场答疑 + 错题本详情追问 + 图形推理原图视觉答疑 + 讲义老师流派注入）
+ */
+export async function askQuestionInlineTutor(params: {
+  moduleL1?: ModuleL1;
+  categoryL2?: string;
+  motherTypeL3?: string;
+  materialText?: string | null;
+  materialImages?: string[];
+  stemText: string;
+  stemImages?: string[];
+  options: QuestionOption[];
+  correctAnswer: string;
+  mySelectedAnswer?: string | null;
+  fastTips?: string;
+  analysisText?: string;
+  chatHistory: ChatTurn[];
+  userQuestion: string;
+  settings: AISettings;
+}): Promise<string> {
+  const { settings } = params;
+
+  // 提取题目自带的 Data URI 配图（如图形推理题干与选项原图），供多模态大模型看图答疑
+  const attachedImages: ImageInputPayload[] = [];
+  const parseDataUri = (
+    uri: string,
+    label: ImageInputPayload['label']
+  ): ImageInputPayload | null => {
+    const m = uri.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!m) return null;
+    return { label, mimeType: m[1], base64: m[2] };
+  };
+  for (const u of params.stemImages || []) {
+    const parsed = parseDataUri(u, '题干图');
+    if (parsed) attachedImages.push(parsed);
+  }
+  for (const u of params.materialImages || []) {
+    const parsed = parseDataUri(u, '资料材料图');
+    if (parsed) attachedImages.push(parsed);
+  }
+
+  // 若包含图形配图且视觉模型可用，优先调用视觉多模态端点看图讲题
+  const hasDiagram = attachedImages.length > 0;
+  const endpoint =
+    hasDiagram &&
+    settings.visionModel.apiKey.trim() &&
+    !isKnownTextOnlyModel(settings.visionModel.modelName)
+      ? settings.visionModel
+      : settings.splitVisionAndReasoning && settings.reasoningModel.apiKey.trim()
+      ? settings.reasoningModel
+      : settings.visionModel;
+
+  const canSendImages =
+    hasDiagram &&
+    settings.ocrFallbackMode !== 'force_ocr' &&
+    !isKnownTextOnlyModel(endpoint.modelName);
+
+  const methodCard =
+    params.moduleL1 && settings.enableFastMethodCards
+      ? METHOD_CARDS_BY_MODULE[params.moduleL1]
+      : '';
+
+  let teacherPersonaBlock = '';
+  try {
+    const plan = await loadStudyPlanState();
+    if (plan?.teacherPersona?.enableInMistakeSolver && plan.teacherPersona.teacherNameOrTag) {
+      const tp = plan.teacherPersona;
+      teacherPersonaBlock = `\n【考生当前学习的老师讲题风格（请优先贴合该流派术语答疑）：${tp.teacherNameOrTag}】\n- 核心心法：${tp.corePhilosophy}\n- 解题步法：${tp.solvingStepsTemplate}\n`;
+    }
+  } catch {
+    // ignore
+  }
+
+  const tagLine = [params.moduleL1, params.categoryL2, params.motherTypeL3]
+    .filter(Boolean)
+    .join(' > ');
+
+  const systemPrompt = `你是考生的专属公考行测实战私教。考生刚刚做完下方这道题并提出了疑问，请一针见血、通俗简明地针对考生的具体困惑解答（控制在 180 字左右，重点讲清考场第一眼破题信号与干扰项排雷）。
+
+${methodCard}${teacherPersonaBlock}
+
+【当前题目上下文】
+${tagLine ? `- 模块与考点：${tagLine}\n` : ''}${params.materialText ? `- 材料：${params.materialText}\n` : ''}- 题干：${params.stemText}
+- 选项：${params.options.map((o) => `${o.key}.${o.text}`).join(' | ')}
+- 标准答案：${params.correctAnswer || '未知'}（考生本次作答：${params.mySelectedAnswer || '未选/直接看解析'}）
+${params.fastTips ? `- 秒杀提示：${params.fastTips}\n` : ''}${params.analysisText ? `- 参考解析：${params.analysisText}` : ''}`;
+
+  return callModelEndpoint(
+    endpoint,
+    systemPrompt,
+    params.userQuestion,
+    canSendImages ? attachedImages : [],
+    params.chatHistory.slice(-8)
+  );
+}
+
 export async function askFollowUpTutor(
   mistake: MistakeRecord,
   userQuestion: string,
   settings: AISettings
 ): Promise<string> {
-  const endpoint = settings.splitVisionAndReasoning
-    ? settings.reasoningModel
-    : settings.visionModel;
-
-  const methodCard = METHOD_CARDS_BY_MODULE[mistake.moduleL1];
-  const systemPrompt = `你是考生的专属公考行测复盘私教。当前正在针对下方这道错题答疑，请一针见血、通俗简明地解答考生的追问。
-
-${methodCard}
-
-【当前错题上下文】
-- 模块与母题：${mistake.moduleL1} > ${mistake.categoryL2} > ${mistake.motherTypeL3}
-${mistake.materialText ? `- 材料：${mistake.materialText}\n` : ''}- 题干：${mistake.stemText}
-- 选项：${mistake.options.map((o) => `${o.key}.${o.text}`).join(' | ')}
-- 正确答案：${mistake.correctAnswer}（考生曾错选：${mistake.myWrongAnswer || '未记录'}）
-- 已有秒杀解析：${mistake.aiFastSolution}`;
-
-  return callModelEndpoint(
-    endpoint,
-    systemPrompt,
+  return askQuestionInlineTutor({
+    moduleL1: mistake.moduleL1,
+    categoryL2: mistake.categoryL2,
+    motherTypeL3: mistake.motherTypeL3,
+    materialText: mistake.materialText,
+    materialImages: mistake.materialImages,
+    stemText: mistake.stemText,
+    stemImages: mistake.stemImages,
+    options: mistake.options,
+    correctAnswer: mistake.correctAnswer,
+    mySelectedAnswer: mistake.myWrongAnswer,
+    fastTips: mistake.pitfallWarning,
+    analysisText: mistake.aiFastSolution,
+    chatHistory: mistake.chatHistory,
     userQuestion,
-    [],
-    mistake.chatHistory.slice(-8)
-  );
+    settings,
+  });
 }
 
 export async function testEndpointConnectivity(endpoint: ModelEndpointConfig): Promise<string> {

@@ -12,13 +12,22 @@ import { PdfQuestionImportModal } from '../components/PdfQuestionImportModal';
 import { QuestionView } from '../components/QuestionView';
 import { ModuleBadge } from '../components/TagBadge';
 import {
+  addRealQuestionToMistakes,
+  getSavedMistakesByMatchedQids,
   queryRealQuestions,
   recordPracticeAttempt,
   saveActiveDrillSession,
   selectSmartQuestionsForDrill,
+  upsertMistake,
 } from '../db/database';
 import { KAOGONG_TAXONOMY, MODULES_L1 } from '../taxonomy/kaogongTaxonomy';
-import { ActiveDrillSession, ModuleL1, RealQuestion } from '../types/models';
+import {
+  ActiveDrillSession,
+  ChatTurn,
+  MistakeRecord,
+  ModuleL1,
+  RealQuestion,
+} from '../types/models';
 
 interface Props {
   refreshTick: number;
@@ -27,6 +36,7 @@ interface Props {
   activeDrillSession?: ActiveDrillSession | null;
   drillFocusSeq?: number;
   onUpdateDrillSession?: (next: ActiveDrillSession | null) => void;
+  onOpenMistake?: (mistake: MistakeRecord) => void;
   presetFilter?: {
     moduleL1: ModuleL1;
     motherTypeL3?: string;
@@ -42,6 +52,7 @@ export function QuestionBankScreen({
   activeDrillSession,
   drillFocusSeq,
   onUpdateDrillSession,
+  onOpenMistake,
   presetFilter,
   onDataChanged,
 }: Props) {
@@ -54,6 +65,9 @@ export function QuestionBankScreen({
   const [questions, setQuestions] = useState<RealQuestion[]>([]);
   const [expandedQid, setExpandedQid] = useState<string | null>(null);
   const [pdfImportVisible, setPdfImportVisible] = useState(false);
+  const [savedMistakeMap, setSavedMistakeMap] = useState<Record<string, MistakeRecord>>({});
+  const [chatMapByQid, setChatMapByQid] = useState<Record<string, ChatTurn[]>>({});
+  const [bankAttemptMap, setBankAttemptMap] = useState<Record<string, string>>({});
 
   // 当首页 AI 生成新题单或点击“去刷题”时，自动切换到「AI 定制刷题单」并展开第一道未做题！
   useEffect(() => {
@@ -99,6 +113,57 @@ export function QuestionBankScreen({
   useEffect(() => {
     loadQuestions();
   }, [loadQuestions, refreshTick]);
+
+  // 同步当前展示题目的错题本收录状态（用于在刷题页显示“已收入错题本”与同步答疑对话）
+  const refreshSavedMistakeMap = useCallback(async () => {
+    const qids = Array.from(
+      new Set([
+        ...(activeDrillSession?.questions.map((q) => q.qid) || []),
+        ...questions.map((q) => q.qid),
+      ])
+    );
+    if (!qids.length) return;
+    const map = await getSavedMistakesByMatchedQids(qids);
+    setSavedMistakeMap(map);
+  }, [activeDrillSession?.questions, questions]);
+
+  useEffect(() => {
+    refreshSavedMistakeMap();
+  }, [refreshSavedMistakeMap, refreshTick]);
+
+  const handleAddQuestionToMistakes = async (
+    q: RealQuestion,
+    wrongAnswer: string,
+    timeSpentSec: number,
+    chatHistory: ChatTurn[]
+  ) => {
+    const { record } = await addRealQuestionToMistakes({
+      question: q,
+      myWrongAnswer: wrongAnswer,
+      timeSpentSec,
+      chatHistory,
+    });
+    setSavedMistakeMap((prev) => ({ ...prev, [q.qid]: record }));
+    if (chatHistory.length > 0) {
+      setChatMapByQid((prev) => ({ ...prev, [q.qid]: chatHistory }));
+    }
+    onDataChanged?.();
+  };
+
+  const handleInlineChatChange = async (q: RealQuestion, nextHistory: ChatTurn[]) => {
+    setChatMapByQid((prev) => ({ ...prev, [q.qid]: nextHistory }));
+    const existingSaved = savedMistakeMap[q.qid];
+    if (existingSaved) {
+      const updated: MistakeRecord = {
+        ...existingSaved,
+        chatHistory: nextHistory,
+        updatedAt: Date.now(),
+      };
+      await upsertMistake(updated);
+      setSavedMistakeMap((prev) => ({ ...prev, [q.qid]: updated }));
+      onDataChanged?.();
+    }
+  };
 
   const handleDrillQuestionAttempt = async (
     q: RealQuestion,
@@ -390,16 +455,34 @@ export function QuestionBankScreen({
                   <View style={styles.expandedWrap}>
                     <QuestionView
                       sourceBadge={q.sourceExam}
+                      moduleL1={q.moduleL1}
+                      categoryL2={q.categoryL2}
+                      motherTypeL3={q.motherTypeL3}
                       materialText={q.materialText}
                       materialImages={q.materialImages}
                       stemText={q.stem}
                       stemImages={q.stemImages}
                       options={q.options}
                       correctAnswer={q.answer}
+                      initialSelectedAnswer={doneInfo?.selectedAnswer || null}
                       fastTips={q.fastTips}
                       analysisText={q.officialAnalysis}
                       defaultRevealAnswer={false}
                       onAttemptComplete={(res) => handleDrillQuestionAttempt(q, res)}
+                      isSavedToMistakes={Boolean(savedMistakeMap[q.qid])}
+                      onAddToMistakes={(wrongAns, spentSec, chatHist) =>
+                        handleAddQuestionToMistakes(q, wrongAns, spentSec, chatHist)
+                      }
+                      onOpenSavedMistake={
+                        savedMistakeMap[q.qid] && onOpenMistake
+                          ? () => onOpenMistake(savedMistakeMap[q.qid])
+                          : undefined
+                      }
+                      enableInlineTutor
+                      initialChatHistory={
+                        chatMapByQid[q.qid] || savedMistakeMap[q.qid]?.chatHistory || []
+                      }
+                      onInlineChatChange={(nextHist) => handleInlineChatChange(q, nextHist)}
                     />
                     {doneInfo && nextQ ? (
                       <Pressable
@@ -455,16 +538,24 @@ export function QuestionBankScreen({
                   <View style={styles.expandedWrap}>
                     <QuestionView
                       sourceBadge={q.sourceExam}
+                      moduleL1={q.moduleL1}
+                      categoryL2={q.categoryL2}
+                      motherTypeL3={q.motherTypeL3}
                       materialText={q.materialText}
                       materialImages={q.materialImages}
                       stemText={q.stem}
                       stemImages={q.stemImages}
                       options={q.options}
                       correctAnswer={q.answer}
+                      initialSelectedAnswer={bankAttemptMap[q.qid] || null}
                       fastTips={q.fastTips}
                       analysisText={q.officialAnalysis}
                       defaultRevealAnswer={false}
                       onAttemptComplete={async (res) => {
+                        setBankAttemptMap((prev) => ({
+                          ...prev,
+                          [q.qid]: res.selectedAnswer,
+                        }));
                         await recordPracticeAttempt({
                           id: `pl_bank_${Date.now()}`,
                           targetType: 'real_question',
@@ -475,6 +566,20 @@ export function QuestionBankScreen({
                           createdAt: Date.now(),
                         });
                       }}
+                      isSavedToMistakes={Boolean(savedMistakeMap[q.qid])}
+                      onAddToMistakes={(wrongAns, spentSec, chatHist) =>
+                        handleAddQuestionToMistakes(q, wrongAns, spentSec, chatHist)
+                      }
+                      onOpenSavedMistake={
+                        savedMistakeMap[q.qid] && onOpenMistake
+                          ? () => onOpenMistake(savedMistakeMap[q.qid])
+                          : undefined
+                      }
+                      enableInlineTutor
+                      initialChatHistory={
+                        chatMapByQid[q.qid] || savedMistakeMap[q.qid]?.chatHistory || []
+                      }
+                      onInlineChatChange={(nextHist) => handleInlineChatChange(q, nextHist)}
                     />
                   </View>
                 ) : null}
